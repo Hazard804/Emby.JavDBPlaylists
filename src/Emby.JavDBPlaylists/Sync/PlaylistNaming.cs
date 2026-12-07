@@ -55,8 +55,8 @@ public static class PlaylistNaming
             return name.Replace("{user}", user, StringComparison.Ordinal);
         }
 
-        if (name.EndsWith("· " + user, StringComparison.Ordinal) ||
-            name.EndsWith($"· {user}", StringComparison.Ordinal))
+        // 已经以「· 用户名」结尾就不再追加（换模板、改用户名时会重复走到这里）。
+        if (name.EndsWith($"· {user}", StringComparison.Ordinal))
         {
             return name;
         }

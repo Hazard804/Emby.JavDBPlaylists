@@ -146,14 +146,16 @@ ILibraryManager.GetItemList(new InternalItemsQuery {
     Recursive = true
 });
 
-// 创建
-IPlaylistManager.CreatePlaylist(new PlaylistCreationRequest {
+// 创建：返回 PlaylistCreationResult（不是 Playlist）
+var result = await IPlaylistManager.CreatePlaylist(new PlaylistCreationRequest {
     Name = name,
     ItemIdList = long[],      // BaseItem.InternalId
     User = owner,
     MediaType = "Video",
     IsPublic = false
 });
+result.Id              // 新播放列表的 ID（字符串）
+result.ItemAddedCount  // 实际加入数（Emby 侧去重后的真实值）
 
 // 追加（内部按 item id 去重）
 IPlaylistManager.AddToPlaylist(long playlistId, long[] itemIds, User user);
@@ -323,7 +325,10 @@ data-controller="__plugin/JavdbPlaylistsjs182"
 4. **冷却不是限流而是止损**：冷却期内 token 也拿不到，继续发只会续期封禁。
 5. **只延长不缩短**：多次 429 取最晚的截止时间；只有登录成功才 `ClearCooldown`。
 6. **配置页的「测试登录」也守冷却**：冷却期直接拒发并提示恢复时间，
-   测试撞了 429/封禁同样把冷却写进 `state.json` —— 否则连点两次测试就等于连发两轮登录。
+   测试撞了 429/封禁同样把冷却落盘 —— 否则连点两次测试就等于连发两轮登录。
+   多用户模式下必须**同时写全局 `state.json`**：profile 模式的同步任务读的是全局那份，
+   只写 `users/state-<uid>.json` 等于没写。凭证错误另落一个 60 秒短冷却
+   （`_loginBlockedUntil` 只在客户端实例里，每次点测试都是新实例）。
 
 ---
 
@@ -337,11 +342,17 @@ data-controller="__plugin/JavdbPlaylistsjs182"
 | `JavdbRateLimitException` | HTTP 429 | 否 | 冷却 + 终止整轮 | `failed` |
 | `JavdbAuthenticationException` | 登录失败 / JWT 失效且重登无效 | 重登 1 次 | 登录失败 60 秒内不重试；本轮终止 | `failed` |
 | `JavdbNetworkException` | 超时 / DNS / 连接重置 | 最多 3 次，退避 5s/10s | 仍失败则跳过该清单 | `failed` |
-| `JavdbApiException` | 其它 `success=0` / 4xx / 5xx | 5xx 已在内层重试 | 跳过该清单 | `failed` |
-| Emby 查询异常 | 库未加载 / 查询失败 | 否 | 该番号记为未命中 | 继续 |
+| `JavdbApiException` | 其它 `success=0` / 4xx / 5xx | 否 | 跳过该清单 | `failed` |
+| Emby 查询异常 | 库未加载 / 查询失败 | 见 8.2（索引重扫一次） | 该番号记为未命中 / 回退逐条搜索 | 继续 |
 | Emby 写入异常 | 创建/追加失败 | 否 | 该清单失败 | `failed` |
 
 每个异常都会写日志，且**不包含密码**。
+
+「是否终止整轮」由 `Javdb/JavdbExceptionPolicy.IsAccountLevel` 单点判定：上表前五行
+（配置 / 冷却 / 封禁 / 429 / 登录失效）为账号级，其余只跳过当前清单。
+
+> 5xx **不在内层重试**：每次重试都要重新排一个 12-20 秒的登录态名额，等于对被风控的账号
+> 再多发几次请求，而源站 5xx 通常不是瞬时的。跳过该清单、下一轮再试更划算。
 
 ---
 
@@ -362,7 +373,8 @@ normalize → 去重 → 排序 → join("|") → SHA256
 
 ### 7.2 状态文件
 
-`{PluginConfigurationsPath}/JavdbPlaylists/state.json`：
+`{PluginConfigurationsPath}/JavdbPlaylists/state.json`（多用户模式下另有
+`users/state-<uid>.json`，字段相同）：
 
 ```json
 {
@@ -392,6 +404,26 @@ normalize → 去重 → 排序 → join("|") → SHA256
 
 写入：`state.json.tmp` → `File.Move(overwrite: true)`。
 读取：损坏 / 空文件 → 空状态 + warning，不崩溃。
+
+#### 两个写入者与「冷却只延长」（v1.8.5 修）
+
+| 写入者 | 写什么 | 入口 |
+| --- | --- | --- |
+| 计划任务 | `Playlists` / `LastRun` / 冷却 | `SaveAsync`（整份，唯一所有者） |
+| 配置页「测试登录」 | 只写冷却 | `UpdateCooldownAsync` / `ClearCooldownAsync` |
+
+两条约束缺一不可：
+
+1. **互斥必须跨实例**：同一个 `state.json` 会被计划任务和配置页 API 各 `new` 一个
+   store 出来，锁放在实例字段上等于没有锁。实现在 `SyncStateStore` 里用
+   `ConcurrentDictionary<string, SemaphoreSlim>` 按文件绝对路径共享。
+2. **冷却只延长不缩短**：整份写回时先与磁盘合并，取更晚的那个截止时间。
+   否则「同步任务载入 → 跑了 30 分钟 → 整份写回」会把这段时间里「测试登录」
+   写进去的冷却抹掉（实测症状：测完显示已冷却，下一轮定时任务照发包）。
+
+唯一允许缩短的路径是 `ClearCooldownAsync`，且只在本轮**真的登录成功**后调用
+（`JavdbRateLimiter.LastLoginSuccessUtc`）—— 源站确认账号可用是唯一可靠的解除信号。
+写入时还会顺手清掉已过期的冷却，避免状态页长期显示「预计 昨天 21:00 恢复」。
 
 ### 7.3 为什么不用 Emby 的 XML 配置存状态
 
@@ -439,6 +471,20 @@ v1.5.1 及更早是「每个库查一次」，7 个库就是 7 次全库扫描�
 
 限定范围却一项都没扫到（库 ID 解析错）会退回「全库扫描 + 路径过滤」并告警，
 绝不静默返回空索引 —— 那会让所有番号都匹配不到。
+
+**页查询失败**（库忙 / 锁表 / 超时）不会让整轮静默失效（v1.8.5 修）：
+
+```
+第 N 页抛异常 → 计数 + break
+   → Build 立刻按同样参数重扫一次（库忙是瞬时的）
+   → 两次结果按「谁扫到的项多」采用；重扫更差时保留第一次的部分结果，不丢已有成果
+   → 全量兜底扫描同样只在新结果更完整时采用
+   → 最终仍有失败页：索引标记 Degraded，日志明确写「未扫到的番号会被判为 Emby 里没有」
+   → 最终扫到 0 项：LibraryIndexProvider 视为「索引不可用」→ 回退逐条搜索
+```
+
+以前的实现是「Warn 一句、给出空索引、不报错」：一次库忙就会让所有番号 0 命中、
+每个清单走 `skipped`、任务状态还是 `success`，日志末尾反而提示「可能是番号写法不对」。
 
 配置了库但一个都解析不出来时**直接抛异常**，不静默退回全库 ——
 否则用户以为在省成本，实际每轮都在扫全库。
@@ -639,15 +685,15 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 
 ---
 
-## 9. 自动更新
+## 11. 自动更新
 
-### 9.1 为什么不用 Emby 官方插件商店
+### 11.1 为什么不用 Emby 官方插件商店
 
 `IInstallationManager.GetLatestCompatibleVersion(name, guid, …)` 查的是官方 catalog，
 本插件没有发布到那里，拿不到我们。所以走自己发 GitHub Release 的路子，
 用 `api.github.com/repos/{owner}/{repo}/releases/latest` 做版本源。
 
-### 9.2 「换文件」的可行边界（实测）
+### 11.2 「换文件」的可行边界（实测）
 
 在 Windows + .NET 8 上验证过（`.tools/diag/swap`）：
 
@@ -671,7 +717,7 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 任一步失败都能把 `.old` 改回原名，插件目录始终有一个可加载的 dll。
 `.old` 在原进程退出前一直占用，所以清理放在下次任务开始时（`CleanupSiblings`）。
 
-### 9.3 校验与信任边界
+### 11.3 校验与信任边界
 
 - 只信任配置里的 `owner/repo` 的 **latest 正式 Release**（`/latest` 天然排除 draft / prerelease）。
 - 资产优先精确名 `Emby.JavDBPlaylists.dll`；名字对不上时退而求其次找 `.dll`（排除 `.pdb`/symbols）。
@@ -679,7 +725,7 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
   防止「代理返回了一个 HTML 错误页却被当成 dll 换上去」。
 - 不执行任何下载内容，只把它当文件替换。
 
-### 9.5 插件 dll 定位（v1.8.1 修）
+### 11.4 插件 dll 定位（v1.8.1 修）
 
 **坑**：Emby 的插件加载器把 dll 读成 `byte[]` 再 `Assembly.Load`，
 所以 `Assembly.Location` 是**空字符串**。v1.7.0~v1.8.0 直接用了它，
@@ -706,7 +752,7 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 每个候选的版本/大小/写入时间、每个被跳过的文件及原因、根目录下的子目录清单。
 日志打完整多行，配置页显示 400 字摘要（`PluginDllLocator.Summarize`）。
 
-### 9.6 重启策略（为什么不是「下完就重启」）
+### 11.5 重启策略（为什么不是「下完就重启」）
 
 `IApplicationHost.Restart()` 会杀掉所有会话。所以只在三个条件同时满足时才调用：
 
@@ -717,7 +763,7 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 否则只换文件 + `NotifyPendingRestart()`（Emby UI 会出现「需要重启」提示），
 等用户自己重启时生效。配置页的「立即检查」永远不重启（用户正在页面上）。
 
-### 9.7 DI 注意
+### 11.6 DI 注意
 
 `AutoUpdateTask` 注入 `IServerApplicationHost` 再 `as IApplicationHost` 取重启能力 ——
 直接注入 `IApplicationHost` 一旦解析失败，任务会从「计划任务」里消失，代价太大。
@@ -726,13 +772,15 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 
 ---
 
-## 11. 已知限制
+## 12. 已知限制
 
 1. **只支持视频类播放列表**（`MediaType = "Video"`），不做音乐/照片。
 2. **不做增量移除**：增量模式只加不减；需要「源删了 Emby 也删」请用重建模式。
    Emby 的播放列表子项是 `LinkedChild` 抽象，公开 API 没有稳定的「媒体项 ID 列表」读法
    （`GetPlaylistItems` 需要传入全量 items 集合），所以不做精确差集。
-3. **不支持多账号**：一个插件实例只服务一个 JavDB 账号（换号会读到别人的收藏）。
+3. **一个 JavDB 账号一次只跑一轮**：多用户模式下若多个用户共用同一账号，
+   任务会串行跑完一个用户再跑下一个（中间还有 12-20 秒间隔），不会并发。
+   每个用户也可以配自己的账号（v1.8.0 起）。
 4. **索引每轮重建**（懒构建：清单全被指纹跳过时不建）：没有订阅 `ItemAdded` 做增量维护；
    27 万项一次分页扫描约 20 秒，对 6 小时一次的任务可接受。
 5. **没有图片/缩略图**：插件不提供缩略图，Emby 显示默认图标。
@@ -740,7 +788,7 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 
 ---
 
-## 12. 后续可做
+## 13. 后续可做
 
 - 索引增量维护（订阅 `ILibraryManager` 的 ItemAdded / ItemRemoved）
 - 片单内容缓存（按清单 ID + 指纹，减少重复抓取）
@@ -751,9 +799,9 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 
 ---
 
-## 13. 多用户与可见范围（v1.8.0）
+## 14. 多用户与可见范围（v1.8.0）
 
-### 13.1 数据模型
+### 14.1 数据模型
 
 ```
 <插件数据>/users/
@@ -776,7 +824,7 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 其余参数（限流、索引分页、更新策略、单次运行上限……）沿用全局配置，
 `PluginConfiguration.ForUser(profile)` 用 `MemberwiseClone` 生成「有效配置」，不改全局对象。
 
-### 13.2 权限判定
+### 14.2 权限判定
 
 `ProfileAccess` 是纯函数，API 层只调它，不自己写 if：
 
@@ -791,7 +839,7 @@ CanChangeVisibility(actorIsAdmin) = actorIsAdmin
 普通用户提交的 `Visibility` / `SharedUserIds` / `SearchLibraryIds` 一律不生效，
 即使伪造 `UserId` 也会被 `actorIsSelf` 拦住。
 
-### 13.3 计划任务的两种模式
+### 14.3 计划任务的两种模式
 
 ```
 config.EnableMultiUserPlaylists && 存在启用中的 profile
@@ -810,7 +858,7 @@ config.EnableMultiUserPlaylists && 存在启用中的 profile
    失败信息写进 `UserSyncOutcome.Error`，任务日志逐个列出。
 4. **进度切段**：`[i/n, (i+1)/n]` 映射到每个用户内部 0-100 的进度。
 
-### 13.4 播放列表归属与命名
+### 14.4 播放列表归属与命名
 
 - 创建时 `PlaylistCreationRequest.User = profile 对应的 Emby User`，归属正确。
 - 名称由 `PlaylistNaming.Build` 生成：
@@ -820,7 +868,7 @@ config.EnableMultiUserPlaylists && 存在启用中的 profile
 - 查找顺序：`state.EmbyPlaylistId` → 同名列表；找到后 `EnsureName` 负责改名。
   这样 Emby 用户名改了、或模板改了，也不会留下孤儿列表。
 
-### 13.5 可见范围如何落地
+### 14.5 可见范围如何落地
 
 `PlaylistVisibilityService.Apply(internalId, owner, visibility, sharedUserIds)`：
 
@@ -842,7 +890,7 @@ desired = { owner: ManageDelete }
   解析不到时退化为写 `ShareLevel.None`（Emby 读到 None 视为无权限）。
 - 整个 Apply 是幂等的：每轮同步结束都会重写一遍，手工改成「公开」会在下一轮被纠正。
 
-### 13.6 API 与身份
+### 14.6 API 与身份
 
 | 路由 | 方法 | 权限 |
 | --- | --- | --- |
@@ -851,7 +899,7 @@ desired = { owner: ManageDelete }
 | `/JavdbPlaylists/Users` | GET | 管理员 |
 | `/JavdbPlaylists/Profile` | POST | 自己（受自助开关限制）/ 管理员 |
 | `/JavdbPlaylists/Profile` | DELETE | 管理员 |
-| `/JavdbPlaylists/Status` | GET | 自己；管理员可带 `?UserId=` |
+| `/JavdbPlaylists/Status` | GET | 自己；管理员可带 `?UserId=`，不带则聚合所有用户（v1.8.5） |
 | `/JavdbPlaylists/TestConnection` | POST | 自己；管理员可带 `UserId` |
 | `/JavdbPlaylists/UpdateStatus` / `CheckUpdate` | GET/POST | 管理员 |
 
@@ -864,7 +912,7 @@ desired = { owner: ManageDelete }
 
 刻意不使用「客户端传 UserId 就信」的模型：`UserId` 只作为「目标」，权限永远由服务端根据当前登录用户判定。
 
-### 13.7 失败模式
+### 14.7 失败模式
 
 | 场景 | 行为 |
 | --- | --- |

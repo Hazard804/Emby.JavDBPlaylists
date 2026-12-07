@@ -40,9 +40,4 @@ public static class JavdbExceptionPolicy
             or JavdbCooldownException
             or JavdbAuthenticationException
             or JavdbConfigurationException;
-
-    /// <summary>值得重试的网络类故障（当前只用于日志分流，重试已在内层完成）。</summary>
-    public static bool IsTransient(Exception? exception) =>
-        exception is JavdbNetworkException
-            or JavdbApiException { HttpStatus: >= 500 };
 }

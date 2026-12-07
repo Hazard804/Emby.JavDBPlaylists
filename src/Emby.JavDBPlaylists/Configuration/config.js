@@ -261,7 +261,8 @@ define([], function () {
 
             ApiClient.updatePluginConfiguration(self.pluginId, config).then(function (result) {
                 Dashboard.processPluginConfigurationUpdateResult(result);
-                self.loadStatus();
+                // 刷新「当前正在看的那个对象」的状态：管理员在看某个用户时不要跳回总览。
+                self.loadStatus(self.selectedUserId || null);
             }, function () {
                 Dashboard.hideLoadingMsg();
                 Dashboard.alert('保存失败，请查看 Emby 日志。');
@@ -715,7 +716,15 @@ define([], function () {
         if (isAdmin) {
             self.renderProfileUserSelect();
             self.renderProfileOverview();
-            self.selectProfileUser(user.id);
+
+            // 保留管理员当前正在编辑的那个用户：保存完某个用户的配置后会走一次 loadIdentity，
+            // 若无条件 selectProfileUser(user.id)，编辑器会突然跳回管理员自己。
+            var keep = self.selectedUserId;
+            var stillExists = !!keep && self.users.some(function (u) {
+                return String(u.userId).toLowerCase() === String(keep).toLowerCase();
+            });
+            self.selectProfileUser(stillExists ? keep : user.id);
+
             self.loadConfig();
             self.loadUpdateStatus();
         } else {

@@ -511,10 +511,6 @@ Console.WriteLine("== 账号级故障判定（按类型，不按文案）==");
     Check("普通业务异常里的「登录」字样不终止整轮", !JavdbExceptionPolicy.IsAccountLevel(misleading), misleading.Message);
     Check("普通异常不终止整轮", !JavdbExceptionPolicy.IsAccountLevel(new InvalidOperationException("封禁 冷却 限流 登录")));
     Check("空异常不终止整轮", !JavdbExceptionPolicy.IsAccountLevel(null));
-
-    Check("网络异常属于可重试", JavdbExceptionPolicy.IsTransient(new JavdbNetworkException("timeout")));
-    Check("5xx 属于可重试", JavdbExceptionPolicy.IsTransient(new JavdbApiException("boom", string.Empty, 503)));
-    Check("4xx 不属于可重试", !JavdbExceptionPolicy.IsTransient(new JavdbApiException("bad", string.Empty, 400)));
 }
 
 Console.WriteLine("== 播放列表命名 ==");

@@ -64,8 +64,8 @@ public sealed class ExistingPlaylist
 /// 用 Emby 的内部服务写播放列表（不经过 HTTP，不需要 API Key）。
 ///
 /// 两种模式：
-/// - Rebuild：删除同名列表后按源顺序重建。顺序正确、幂等，是默认值。
-/// - Incremental：只追加，不动已有条目。Emby 内部会去重，但顺序变成「旧 + 新」。
+/// - <b>Incremental（默认）</b>：只追加，不动已有条目。Emby 内部会去重，但顺序变成「旧 + 新」。
+/// - <b>Rebuild</b>：删除同名列表后按源顺序重建。顺序正确、幂等，代价是删除与创建之间有一个窗口期。
 /// </summary>
 public sealed class EmbyPlaylistWriter
 {
@@ -246,18 +246,30 @@ public sealed class EmbyPlaylistWriter
             false);
     }
 
-    /// <summary>按 Emby 播放列表 ID（GUID N 格式）精确查找。</summary>
+    /// <summary>
+    /// 按 Emby 播放列表 ID 精确查找。
+    ///
+    /// ID 的写法在不同来源里不一致：我们自己存的是 <c>Guid.ToString("N")</c>（无连字符），
+    /// 而 <c>PlaylistCreationResult.Id</c> 由 Emby 拼装，格式取决于服务器实现（可能是 "D" 带连字符）。
+    /// 比较前统一去掉分隔符并忽略大小写，否则这条「按 ID 找回旧列表」的路径会静默失效 ——
+    /// 后果是用户在 Emby 里给播放列表改过名之后，插件按 ID 找不到、按名字也找不到，
+    /// 于是又重建出一个重复列表。
+    /// </summary>
     public ExistingPlaylist? FindPlaylistById(string? playlistId)
     {
-        var normalized = (playlistId ?? string.Empty).Trim();
+        var normalized = NormalizeId(playlistId);
         if (normalized.Length == 0)
         {
             return null;
         }
 
         return ListPlaylists()
-            .FirstOrDefault(p => string.Equals(p.Id, normalized, StringComparison.OrdinalIgnoreCase));
+            .FirstOrDefault(p => string.Equals(NormalizeId(p.Id), normalized, StringComparison.Ordinal));
     }
+
+    /// <summary>把播放列表 ID 归一成「无分隔符小写」形式，用于跨格式比较。</summary>
+    private static string NormalizeId(string? value) =>
+        (value ?? string.Empty).Trim().Replace("-", string.Empty).ToLowerInvariant();
 
     /// <summary>
     /// 名称变了就改名（用户改名、或换了名称模板）。
