@@ -464,17 +464,33 @@ define([], function () {
     };
 
     // ── 生命周期 ────────────────────────────────────────────────────────
+    //
+    // 这里必须返回 function init(view)，不能返回带 onResume / onPause 的构造器。
+    //
+    // Emby 4.10 的 viewmanager.addMethodsToPluginControllerFactory 逻辑是：
+    //     controllerFactory.prototype.onResume && controllerFactory.prototype.onPause
+    //         ? 直接用你的控制器（不再包 BaseView）
+    //         : 用 BaseView 包一层（onBeginResume / onResume / onPause 都是 BaseView 提供的）
+    // 而显示链路是：
+    //     (controller.onBeginResume(...) || Promise.resolve()).then(() => 移除 page-hidden)
+    //
+    // 也就是说：自己实现 onResume 和 onPause 等于声明「我是完整视图控制器」，
+    // 于是 Emby 不再套 BaseView —— 而 onBeginResume 只存在于 BaseView，
+    // 结果就是 `viewController.onBeginResume is not a function`，页面永远停在 page-hidden。
+    //
+    // 返回一个普通函数后，Emby 会自动用 BaseView 包装，onBeginResume 就由 BaseView 提供；
+    // 数据加载改挂 viewshow 事件（CustomCssJS、JavScraper 等插件都是这个写法）。
 
-    JavdbPlaylistsConfigController.prototype.onResume = function () {
-        this.loadConfig();
-        this.loadStatus();
+    return function init(view) {
+        var controller = new JavdbPlaylistsConfigController(view);
+
+        view.addEventListener('viewshow', function () {
+            controller.loadConfig();
+            controller.loadStatus();
+        });
+
+        view.addEventListener('viewhide', function () {
+            Dashboard.hideLoadingMsg();
+        });
     };
-
-    JavdbPlaylistsConfigController.prototype.onPause = function () {
-    };
-
-    JavdbPlaylistsConfigController.prototype.destroy = function () {
-    };
-
-    return JavdbPlaylistsConfigController;
 });

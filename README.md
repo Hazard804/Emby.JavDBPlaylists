@@ -39,7 +39,9 @@
    - Linux：`/var/lib/emby/plugins/JavDBPlaylists/`
    - Docker：`/config/plugins/JavDBPlaylists/`
 3. 重启 Emby。
-4. 控制台 → 插件 → 找到 **JavDB Playlists** → 设置。
+4. 两个入口：
+   - 控制台 → 插件 → **JavDB Playlists**（插件卡片）
+   - 控制台 → 左侧「Emby Server」区域 → **JavDB 片单**（`EnableInMainMenu` + `MenuSection=server`）
 
 ### 2.2 一条命令更新（Windows / PowerShell 7）
 
@@ -241,6 +243,9 @@ JavDB App API                         Emby 进程内
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
+| 点开插件没有任何反应，控制台报 `viewController.onBeginResume is not a function` | 控制器自己实现了 `onResume`/`onPause`，Emby 因此不再用 BaseView 包装它，而 `onBeginResume` 只有 BaseView 才有 | 升到 v1.4.0+（控制器改为返回 `function init(view)`，交给 Emby 包装）。改完记得 `Ctrl+Shift+R` 硬刷新 |
+| 页面能打开但控件不显示 | 浏览器缓存了旧的 `configurationpage` 响应 | `Ctrl+Shift+R`；页面 URL 带的是 Emby 版本号，换插件版本不会自动失效 |
+| 左侧（控制台侧栏）没有入口 | 页面没声明 `EnableInMainMenu` / `MenuSection` | v1.4.0+ 已声明：控制台 → 左侧「Emby Server」区域 → **JavDB 片单** |
 | `JavDB 账号被源站封禁` | 请求太快或历史行为被判定异常 | 等冷却结束（默认 60 分钟），确认间隔没被调小 |
 | `JavDB 接口限流（HTTP 429）` | IP 或账号被限流 | 等 10 分钟；必要时把间隔调大 |
 | `登录态无效` 反复出现 | 密码改了 / 账号在别处登录被顶 | 重新填密码，点「测试登录」 |

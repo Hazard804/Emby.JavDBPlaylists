@@ -183,6 +183,64 @@ ILibraryManager.DeleteItems(new[] { playlistInternalId });
 
 选择建议：清单内容经常整批换（比如每周榜单）用 Rebuild；只增不减的收藏用 Incremental。
 
+### 4.5 Web 配置页的加载契约（踩过的坑）
+
+Emby 4.10 的 `viewmanager` 有这么一段（压缩后）：
+
+```js
+var prototype = options.controllerFactory.prototype;
+return prototype.onResume && prototype.onPause
+    ? Promise.resolve()                                  // 认为是完整视图控制器，不包装
+    : 用 BaseView 包一层（onBeginResume / onResume / onPause 由 BaseView 提供）
+```
+
+页面显示链路是：
+
+```js
+(viewController.onBeginResume(viewManagerInstance) || Promise.resolve())
+    .then(() => newViewInfo.view.classList.remove('page-hidden'))
+```
+
+`onBeginResume` **只存在于 BaseView**。所以控制器原型上一旦同时出现 `onResume` 和 `onPause`，
+Emby 就判定「这是完整控制器」，不再包 BaseView —— 结果是 `onBeginResume is not a function`，
+`page-hidden` 永远摘不掉，页面 0×0。
+
+因此控制器的正确形态是：
+
+```js
+define([], function () {
+    return function init(view) {      // ← 普通函数，不带 onResume / onPause
+        var ctl = new Controller(view);
+        view.addEventListener('viewshow', function () { ctl.loadConfig(); });
+    };
+});
+```
+
+Emby 会把这个函数包成 BaseView 子类，生命周期由 BaseView 提供；数据加载挂 `viewshow`，
+和 CustomCssJS、JavScraper 等插件的写法一致。
+
+另外两个必须满足的点：
+
+| 要求 | 原因 |
+| --- | --- |
+| 根节点声明 `data-controller="__plugin/<页面名>js"` | 没有它视图管理器根本不会构造控制器 |
+| HTML 页在前、控制器 JS 页在后，且两者都注册进 `GetPages()` | 「插件」卡片按 PluginId 取第一个配置页；控制器 JS 必须能被 `configurationpage?name=...js` 取到 |
+| 不能把逻辑写在 HTML 的内联 `<script>` 里 | 页面是 `innerHTML` 插入的，内联脚本不会执行 |
+
+左侧导航入口（控制台侧栏）由这三个字段决定：
+
+```csharp
+EnableInMainMenu = true,
+MenuSection = "server",      // 控制台左栏的「Emby Server」分组
+MenuIcon = "playlist_play",
+DisplayName = "JavDB 片单"
+```
+
+`MenuSection` 决定落在哪个分组（`server` / `devices` / `transcoding`）；
+`ConfigurationPages?EnableInMainMenu=true` 是侧栏的数据源，
+`?EnableInUserMenu=false` 是插件卡片的数据源 —— 两个过滤条件互不影响，
+所以 `EnableInMainMenu = true` 不会把页面从插件列表里挤掉。
+
 ---
 
 ## 5. 限流状态机

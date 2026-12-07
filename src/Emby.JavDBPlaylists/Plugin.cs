@@ -63,15 +63,20 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         // 顺序很重要：Emby 的「插件」列表按 PluginId 取第一个配置页作为卡片入口，
         // 所以 HTML 页必须排在控制器 JS 页之前。
         //
-        // 两个页面都必须 EnableInMainMenu = false：该标记为 true 的页面会被
-        // /web/configurationpages?EnableInUserMenu=false 过滤掉，插件卡片就会指向 JS 页（打开一片空白）。
+        // EnableInMainMenu + MenuSection + MenuIcon + DisplayName 是左侧导航入口的标准写法
+        // （JavScraper、Backup & Restore、CustomCssJS Provider 都是这样注册的）。
+        // 它不会把页面从「插件」卡片列表里挤掉：那边的过滤条件是 EnableInUserMenu，
+        // 和这个标记是两回事（已在真实服务器上核对过 /web/configurationpages 的返回）。
         return new[]
         {
             new PluginPageInfo
             {
                 Name = "JavdbPlaylists",
                 EmbeddedResourcePath = ConfigPageResource,
-                EnableInMainMenu = false
+                EnableInMainMenu = true,
+                MenuSection = "server",
+                MenuIcon = "playlist_play",
+                DisplayName = "JavDB 片单"
             },
             new PluginPageInfo
             {
