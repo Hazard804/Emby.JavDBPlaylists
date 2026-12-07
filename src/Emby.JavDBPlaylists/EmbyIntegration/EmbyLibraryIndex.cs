@@ -127,47 +127,95 @@ public sealed class EmbyLibraryIndex
     /// </summary>
     /// <param name="scope">搜索范围；<c>null</c> 或未限制时扫描全库。</param>
     /// <param name="pageSize">每页多少项；<c>&lt;= 0</c> = 一次性全量查询（旧行为）。</param>
+    /// <param name="pageDelayMs">
+    /// 每页之间停顿多少毫秒（0 = 不停顿）。大库扫描时留一点空隙，
+    /// 让 Emby 的播放 / 转码 / 刮削线程能抢到 CPU 与数据库，避免「扫库时视频卡一下」。
+    /// </param>
     public static EmbyLibraryIndex Build(
         ILibraryManager libraryManager,
         ILogger logger,
         LibraryScope? scope,
         int pageSize,
+        int pageDelayMs,
         CancellationToken cancellationToken)
     {
         var effectivePageSize = pageSize <= 0 ? 0 : Math.Max(MinPageSize, pageSize);
+        var effectiveDelay = pageDelayMs <= 0 ? 0 : Math.Min(pageDelayMs, 2_000);
 
         if (effectivePageSize == 0)
         {
             logger.Warn("索引分页已关闭（IndexPageSize=0），本轮会一次性把整库媒体对象读进内存，峰值内存可能很高。");
         }
 
-        var index = Scan(libraryManager, logger, scope, effectivePageSize, cancellationToken, out var expectedTotal);
-
-        // 分页依赖「同一查询多次执行结果稳定」。个别改版服务器上做不到，
-        // 于是会出现「去重后数量对不上总数」的情况 —— 这时宁可多占内存也不能漏番号，退回一次性全量扫描。
-        var uniqueScanned = index.ScannedCount - index.DuplicateCount;
-        if (effectivePageSize > 0 &&
-            expectedTotal > 0 &&
-            uniqueScanned < expectedTotal * 0.98)
+        // 扫描线程降到 BelowNormal：Emby 的播放/转码线程是 Normal，Windows 调度会优先它们。
+        // 只在扫描期间降，退出时恢复（线程池线程会被复用，不能把优先级留在那里）。
+        var originalPriority = Thread.CurrentThread.Priority;
+        var lowered = false;
+        try
         {
-            logger.Warn(
-                $"分页扫描只拿到 {uniqueScanned}/{expectedTotal} 项，疑似该 Emby 版本分页顺序不稳定；" +
-                "改为一次性全量扫描重建索引（峰值内存会升高）。");
-
-            index = Scan(libraryManager, logger, scope, 0, cancellationToken, out _);
+            if (originalPriority == ThreadPriority.Normal)
+            {
+                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                lowered = true;
+            }
+        }
+        catch
+        {
+            // 某些宿主不允许改优先级，忽略。
         }
 
-        // 限定范围却一项都没扫到：多半是这个版本不认 TopParentIds（或库 ID 解析错了）。
-        // 静默返回空索引会让「所有番号都匹配不到」，比多扫一次全库糟糕得多 —— 退回全库 + 路径过滤。
-        if (index.ScannedCount == 0 && scope is { IsRestricted: true })
+        try
         {
-            logger.Warn(
-                "搜索范围内的库没有扫到任何视频项，退回全库扫描并按库路径过滤（结果仍然正确，只是慢一些）。");
+            var index = Scan(libraryManager, logger, scope, effectivePageSize, effectiveDelay, cancellationToken, out var expectedTotal);
 
-            index = Scan(libraryManager, logger, scope, effectivePageSize, cancellationToken, out _, ignoreTopParentIds: true);
+            // 分页依赖「同一查询多次执行结果稳定」。个别改版服务器上做不到，
+            // 于是会出现「去重后数量对不上总数」的情况 —— 这时宁可多占内存也不能漏番号，退回一次性全量扫描。
+            var uniqueScanned = index.ScannedCount - index.DuplicateCount;
+            if (effectivePageSize > 0 &&
+                expectedTotal > 0 &&
+                uniqueScanned < expectedTotal * 0.98)
+            {
+                logger.Warn(
+                    $"分页扫描只拿到 {uniqueScanned}/{expectedTotal} 项，疑似该 Emby 版本分页顺序不稳定；" +
+                    "改为一次性全量扫描重建索引（峰值内存会升高）。");
+
+                index = Scan(libraryManager, logger, scope, 0, 0, cancellationToken, out _);
+            }
+
+            // 限定范围却一项都没扫到：多半是这个版本不认 TopParentIds（或库 ID 解析错了）。
+            // 静默返回空索引会让「所有番号都匹配不到」，比多扫一次全库糟糕得多 —— 退回全库 + 路径过滤。
+            if (index.ScannedCount == 0 && scope is { IsRestricted: true })
+            {
+                logger.Warn(
+                    "搜索范围内的库没有扫到任何视频项，退回全库扫描并按库路径过滤（结果仍然正确，只是慢一些）。");
+
+                index = Scan(
+                    libraryManager,
+                    logger,
+                    scope,
+                    effectivePageSize,
+                    effectiveDelay,
+                    cancellationToken,
+                    out _,
+                    ignoreTopParentIds: true);
+            }
+
+            return index;
         }
-
-        return index;
+        finally
+        {
+            if (lowered)
+            {
+                try
+                {
+                    Thread.CurrentThread.Priority = originalPriority;
+                }
+                catch
+                {
+                    // 忽略。
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -220,6 +268,7 @@ public sealed class EmbyLibraryIndex
         ILogger logger,
         LibraryScope? scope,
         int pageSize,
+        int pageDelayMs,
         CancellationToken cancellationToken,
         out int expectedTotal,
         bool ignoreTopParentIds = false)
@@ -394,6 +443,19 @@ public sealed class EmbyLibraryIndex
             {
                 logger.Info(
                     $"索引扫描进度：{scanned} 项 / {pages} 页，托管堆 {MemoryTrim.ManagedHeapMb()} MB。");
+            }
+
+            // 页间空隙：把 CPU 与 SQLite 连接让出去，正在播放/转码的会话不会被这一轮扫描挤到。
+            if (pageDelayMs > 0)
+            {
+                try
+                {
+                    Thread.Sleep(pageDelayMs);
+                }
+                catch (ThreadInterruptedException)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
             }
         }
 

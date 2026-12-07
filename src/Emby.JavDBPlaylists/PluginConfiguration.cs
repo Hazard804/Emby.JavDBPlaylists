@@ -150,6 +150,15 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public int IndexPageSize { get; set; } = 20_000;
 
+    /// <summary>
+    /// 索引扫描时每页之间停顿多少毫秒。
+    ///
+    /// 大库扫描是「单核跑满 + 连续数据库查询」，会跟播放 / 转码 / 刮削抢资源。
+    /// 留一点空隙（默认 150ms，14 页也就多 2 秒），让 Emby 的其他线程能插进来。
+    /// 0 = 不停顿（最快，但对正在播放的会话更不友好）。
+    /// </summary>
+    public int IndexPageDelayMs { get; set; } = 150;
+
     /// <summary>Emby 库搜索并发数（仅索引构建失败、回退搜索时生效）。</summary>
     public int EmbySearchConcurrency { get; set; } = 4;
 
@@ -222,6 +231,11 @@ public class PluginConfiguration : BasePluginConfiguration
         if (IndexPageSize != 0 && (IndexPageSize < 500 || IndexPageSize > 200_000))
         {
             errors.Add("索引分页大小必须是 0（不分页）或 500-200000 之间。");
+        }
+
+        if (IndexPageDelayMs < 0 || IndexPageDelayMs > 2_000)
+        {
+            errors.Add("索引页间停顿必须在 0-2000 毫秒之间。");
         }
 
         if (MaxRunMinutes < 5 || MaxRunMinutes > 1440)

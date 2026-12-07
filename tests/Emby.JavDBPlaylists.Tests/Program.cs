@@ -233,6 +233,15 @@ Check("分页过小报错", pageTooSmall.Validate().Any(e => e.Contains("分页�
 var pageBig = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", IndexPageSize = 200000 };
 Check("分页上限合法", pageBig.Validate().Count == 0, string.Join("；", pageBig.Validate()));
 
+var delayNegative = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", IndexPageDelayMs = -1 };
+Check("负的页间停顿报错", delayNegative.Validate().Any(e => e.Contains("页间停顿")), string.Join("；", delayNegative.Validate()));
+
+var delayTooBig = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", IndexPageDelayMs = 2001 };
+Check("页间停顿上限报错", delayTooBig.Validate().Any(e => e.Contains("页间停顿")), string.Join("；", delayTooBig.Validate()));
+
+var delayZero = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", IndexPageDelayMs = 0 };
+Check("页间停顿 0 合法", delayZero.Validate().Count == 0, string.Join("；", delayZero.Validate()));
+
 Console.WriteLine("== 指纹 ==");
 var f1 = SyncStateStore.ComputeFingerprint(new[] { "ABC-123", "SSIS-001", "abc-123" });
 var f2 = SyncStateStore.ComputeFingerprint(new[] { "SSIS-001", "ABC-123" });

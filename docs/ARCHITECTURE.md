@@ -431,6 +431,20 @@ v1.5.1 及更早是「每个库查一次」，7 个库就是 7 次全库扫描�
 分页依赖「同一查询多次执行结果稳定」；若某版本做不到（去重后数量明显少于总数），
 自动退回一次性全量扫描并告警 —— 宁可多占内存也不能漏番号。
 
+**对宿主的影响控制**（v1.6.1）：
+
+- 扫描线程在 `Build` 期间降到 `ThreadPriority.BelowNormal`，`finally` 中恢复 ——
+  Windows 调度优先播放/转码线程；这是线程池线程，必须恢复，否则会污染后续任务。
+- 页间停顿 `IndexPageDelayMs`（默认 150ms）：14 页只多约 2 秒，换 Emby 其他查询的插空机会。
+- 收尾 GC 分两档：`MemoryTrim.Collect(logger, reason, canPause)`。
+  `canPause=false`（`ISessionManager.Sessions` 里有未暂停的 `NowPlayingItem`）= 只用
+  `GC.Collect(2, Optimized, blocking:false)` 回收死对象，不做 LOH 压缩；
+  `canPause=true`（没人播放）才用 `Forced + blocking + compacting` 把大对象页真正还给系统。
+  这样「内存不释放」的修复不会以播放卡顿为代价。
+
+注：`ISessionManager` 在 4.9 SDK 里只有 `Sessions` 属性，没有 `GetSessions()`；
+`SessionInfo.NowPlayingItem` 是 `BaseItemDto`，`PlayState.IsPaused` 为 `bool`。
+
 ### 8.3 归一化
 
 ```

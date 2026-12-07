@@ -337,12 +337,23 @@
                     <span id="libraryScopeHint" class="jp-note"></span>
                 </div>
 
-                <div class="inputContainer">
-                    <label class="inputLabel inputLabelUnfocused" for="txtIndexPageSize">索引分页大小</label>
-                    <input id="txtIndexPageSize" type="number" min="0" max="200000" is="emby-input" />
-                    <div class="fieldDescription">
-                        每页从 Emby 拉多少项来建索引，默认 20000。分页把内存峰值压到一页的量级；
-                        0 = 一次性全量查询（只在分页异常时用，峰值内存最高）。
+                <div class="jp-grid">
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="txtIndexPageSize">索引分页大小</label>
+                        <input id="txtIndexPageSize" type="number" min="0" max="200000" is="emby-input" />
+                        <div class="fieldDescription">
+                            每页从 Emby 拉多少项来建索引，默认 20000。分页把内存峰值压到一页的量级；
+                            0 = 一次性全量查询（只在分页异常时用，峰值内存最高）。
+                        </div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="txtIndexPageDelayMs">页间停顿（毫秒）</label>
+                        <input id="txtIndexPageDelayMs" type="number" min="0" max="2000" is="emby-input" />
+                        <div class="fieldDescription">
+                            每页扫完停一下，把 CPU 让给正在播放 / 转码的会话。默认 150（27 万项只多花 2 秒）。
+                            0 = 不停顿。
+                        </div>
                     </div>
                 </div>
             </div>

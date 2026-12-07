@@ -3,6 +3,7 @@ using Emby.JavDBPlaylists.EmbyIntegration;
 using Emby.JavDBPlaylists.Javdb;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Logging;
 
 namespace Emby.JavDBPlaylists.Sync;
@@ -65,17 +66,20 @@ public sealed class PlaylistSyncService
     private readonly ILibraryManager _libraryManager;
     private readonly IPlaylistManager _playlistManager;
     private readonly IUserManager _userManager;
+    private readonly ISessionManager _sessionManager;
     private readonly ILogger _logger;
 
     public PlaylistSyncService(
         ILibraryManager libraryManager,
         IPlaylistManager playlistManager,
         IUserManager userManager,
+        ISessionManager sessionManager,
         ILogManager logManager)
     {
         _libraryManager = libraryManager;
         _playlistManager = playlistManager;
         _userManager = userManager;
+        _sessionManager = sessionManager;
         _logger = logManager.GetLogger("JavDB Playlists");
     }
 
@@ -158,7 +162,9 @@ public sealed class PlaylistSyncService
             _logger,
             scope,
             config.UseLibraryIndex,
-            config.IndexPageSize);
+            config.IndexPageSize,
+            config.IndexPageDelayMs,
+            CanPauseForGc);
 
         _logger.Info(
             $"同步启动内存基线：进程占用 {MemoryTrim.WorkingSetMb()} MB，托管堆 {MemoryTrim.ManagedHeapMb()} MB。");
@@ -352,13 +358,15 @@ public sealed class PlaylistSyncService
         finally
         {
             // 索引（以及扫描期间的临时对象）到这里一定不再需要：
-            // 显式丢掉引用再压缩一次 LOH，否则 Emby 进程的内存会一直停在峰值上。
+            // 显式丢掉引用再回收一次，否则 Emby 进程的内存会一直停在峰值上。
+            // 有人正在播放时不阻塞进程（只做后台回收），避免一次 GC 停顿变成播放卡顿。
             var indexBuilt = indexProvider.Built;
+            var canPause = indexProvider.CanPauseForGc();
             indexProvider.Release();
 
             if (indexBuilt)
             {
-                MemoryTrim.Collect(_logger, "本轮同步结束");
+                MemoryTrim.Collect(_logger, "本轮同步结束", canPause);
             }
         }
     }
@@ -1087,6 +1095,41 @@ public sealed class PlaylistSyncService
         }
 
         return sanitized.Length <= 180 ? sanitized : sanitized[..180];
+    }
+
+    /// <summary>
+    /// 当前是否允许为了回收内存阻塞整个进程（停下所有线程做 LOH 压缩）。
+    ///
+    /// 有人正在播放且未暂停时返回 false —— 一次 0.5-3 秒的 Stop-The-World 会让播放端卡一下，
+    /// 而内存晚一点回收没有任何代价，后台 GC 照样会回收死对象。
+    /// </summary>
+    private bool CanPauseForGc()
+    {
+        try
+        {
+            // ISessionManager 在本版 SDK 里只有 Sessions 属性（没有 GetSessions()）。
+            var sessions = _sessionManager.Sessions;
+            if (sessions is null)
+            {
+                return true;
+            }
+
+            foreach (var session in sessions)
+            {
+                if (session?.NowPlayingItem is not null && session.PlayState is { IsPaused: false })
+                {
+                    _logger.Info($"检测到「{session.UserName}」正在播放，本轮内存回收改为非阻塞模式。");
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug($"读取会话状态失败（按空闲处理）：{ex.Message}");
+            return true;
+        }
     }
 
     private static bool IsFatal(string message)

@@ -10,18 +10,20 @@ namespace Emby.JavDBPlaylists.EmbyIntegration;
 /// 为什么需要它：Emby 服务器进程常年跑着，插件一次全库扫描会瞬时分配几十万个
 /// <c>BaseItem</c> 对象（绝大多数落在 LOH 上）。.NET 的 Server GC 在空闲时不会把
 /// 释放掉的页还给操作系统 —— 于是用户看到「内存涨上去就不下来」，
-/// 而实际上托管对象早就死了。这里做两件事：
-/// <list type="number">
-/// <item>把托管堆 / 进程占用打进日志，让「涨了多少、回收了多少」有据可查。</item>
-/// <item>在扫描结束后主动触发一次「压缩 LOH」的 GC，把大对象页还给系统。</item>
-/// </list>
+/// 而实际上托管对象早就死了。
 ///
-/// 只在大动作之后调用（索引构建完成 / 一轮同步结束），不做定时 GC ——
-/// 定时强制 GC 反而会拖慢服务器。
+/// 但强制 GC 是**阻塞**的（Stop-The-World）：大堆 + LOH 压缩可能让整个服务器停顿
+/// 0.5-3 秒。正在播放 / 转码时停顿会直接变成卡顿，所以：
+/// <list type="bullet">
+/// <item>有人正在播放（未暂停）时只做非阻塞回收 —— 死对象照样回收，只是不做 LOH 压缩；</item>
+/// <item>没人播放时才做带 LOH 压缩的阻塞回收，把大对象页真正还给系统。</item>
+/// </list>
+/// 另外只在大动作之后调用（索引构建完成 / 一轮同步结束），不做定时 GC ——
+/// 定时强制 GC 反而会一直拖慢服务器。
 /// </summary>
 internal static class MemoryTrim
 {
-    /// <summary>托管堆大小（MB）。GC 回收后会立刻反映出来。</summary>
+    /// <summary>托管堆大小（MB）。</summary>
     public static long ManagedHeapMb() => GC.GetTotalMemory(forceFullCollection: false) / (1024 * 1024);
 
     /// <summary>进程工作集（MB）。注意：工作集回落的时机比托管堆慢。</summary>
@@ -39,18 +41,21 @@ internal static class MemoryTrim
     }
 
     /// <summary>
-    /// 主动回收并压缩大对象堆。
+    /// 回收一次。
     /// </summary>
     /// <param name="logger">日志。</param>
     /// <param name="reason">回收原因，会写进日志。</param>
-    public static void Collect(ILogger logger, string reason)
+    /// <param name="canPause">
+    /// 是否允许阻塞整个进程。false（有人正在播放/转码）= 只做非阻塞回收，不压缩 LOH。
+    /// </param>
+    public static void Collect(ILogger logger, string reason, bool canPause)
     {
         var heapBefore = ManagedHeapMb();
         var workingSetBefore = WorkingSetMb();
 
         try
         {
-            // LOH 默认不压缩，所以 27 万个对象释放后页仍然是碎片；设一次 CompactOnce 让这次 GC 顺带整理。
+            // LOH 默认不压缩，所以几十万个对象释放后页仍然是碎片；设一次 CompactOnce 让这次 GC 顺带整理。
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         }
         catch
@@ -60,7 +65,15 @@ internal static class MemoryTrim
 
         try
         {
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (canPause)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            }
+            else
+            {
+                // 后台回收：不暂停进程，死对象照样回收；LOH 碎片留到下一次空闲的阻塞回收再整理。
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false, compacting: false);
+            }
         }
         catch (Exception ex)
         {
@@ -69,6 +82,7 @@ internal static class MemoryTrim
         }
 
         logger.Info(
-            $"内存回收（{reason}）：托管堆 {heapBefore} MB → {ManagedHeapMb()} MB，进程占用 {workingSetBefore} MB → {WorkingSetMb()} MB。");
+            $"内存回收（{reason}{(canPause ? string.Empty : "，非阻塞：有会话正在播放")}）：" +
+            $"托管堆 {heapBefore} MB → {ManagedHeapMb()} MB，进程占用 {workingSetBefore} MB → {WorkingSetMb()} MB。");
     }
 }

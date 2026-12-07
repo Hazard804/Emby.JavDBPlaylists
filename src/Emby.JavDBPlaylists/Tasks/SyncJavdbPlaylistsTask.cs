@@ -2,6 +2,7 @@ using Emby.JavDBPlaylists.Logging;
 using Emby.JavDBPlaylists.Sync;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Tasks;
 
@@ -26,13 +27,19 @@ public sealed class SyncJavdbPlaylistsTask : IScheduledTask, IConfigurableSchedu
         ILibraryManager libraryManager,
         IPlaylistManager playlistManager,
         IUserManager userManager,
+        ISessionManager sessionManager,
         ILogManager logManager)
     {
         // Plugin 的构造函数拿不到 ILogManager（Emby 用固定参数创建），
         // 任务由 DI 创建，这里把真正的 logger 挂到全局入口。
         PluginLog.Attach(logManager);
         _logger = logManager.GetLogger("JavDB Playlists");
-        _service = new PlaylistSyncService(libraryManager, playlistManager, userManager, logManager);
+        _service = new PlaylistSyncService(
+            libraryManager,
+            playlistManager,
+            userManager,
+            sessionManager,
+            logManager);
     }
 
     /// <summary>是否已有实例在跑（手动 + 定时同时触发时用于提示）。</summary>
