@@ -494,6 +494,29 @@ Console.WriteLine("== 索引构建：页查询失败不能静默降级 ==");
     providerPartial.Release();
 }
 
+Console.WriteLine("== 账号级故障判定（按类型，不按文案）==");
+{
+    Check("封禁 → 终止整轮", JavdbExceptionPolicy.IsAccountLevel(new JavdbBannedException("x", TimeSpan.FromMinutes(60))));
+    Check("429 → 终止整轮", JavdbExceptionPolicy.IsAccountLevel(new JavdbRateLimitException("x", TimeSpan.FromMinutes(10))));
+    Check("本地冷却 → 终止整轮", JavdbExceptionPolicy.IsAccountLevel(new JavdbCooldownException("x", TimeSpan.FromMinutes(5))));
+    Check("登录失败 → 终止整轮", JavdbExceptionPolicy.IsAccountLevel(new JavdbAuthenticationException("x")));
+    Check("配置不全 → 终止整轮", JavdbExceptionPolicy.IsAccountLevel(new JavdbConfigurationException("x")));
+
+    // 回归：旧实现用「登录/封禁/限流/冷却」四个中文子串判定，
+    // 一个普通业务异常只要消息里带上这些词就会误终止整轮（清单名经常含这些词）。
+    var misleading = new JavdbApiException(
+        "清单「登录合集」处理失败：该清单已被作者设为私密",
+        "ListNotFound",
+        200);
+    Check("普通业务异常里的「登录」字样不终止整轮", !JavdbExceptionPolicy.IsAccountLevel(misleading), misleading.Message);
+    Check("普通异常不终止整轮", !JavdbExceptionPolicy.IsAccountLevel(new InvalidOperationException("封禁 冷却 限流 登录")));
+    Check("空异常不终止整轮", !JavdbExceptionPolicy.IsAccountLevel(null));
+
+    Check("网络异常属于可重试", JavdbExceptionPolicy.IsTransient(new JavdbNetworkException("timeout")));
+    Check("5xx 属于可重试", JavdbExceptionPolicy.IsTransient(new JavdbApiException("boom", string.Empty, 503)));
+    Check("4xx 不属于可重试", !JavdbExceptionPolicy.IsTransient(new JavdbApiException("bad", string.Empty, 400)));
+}
+
 Console.WriteLine("== 播放列表命名 ==");
 CheckEqual(
     "模板含 {user}",

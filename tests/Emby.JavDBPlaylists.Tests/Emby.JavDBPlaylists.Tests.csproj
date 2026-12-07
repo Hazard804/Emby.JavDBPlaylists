@@ -25,6 +25,7 @@
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Javdb\JavdbSignature.cs" Link="JavdbSignature.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Javdb\JavdbRateLimiter.cs" Link="JavdbRateLimiter.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Javdb\JavdbExceptions.cs" Link="JavdbExceptions.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Javdb\JavdbExceptionPolicy.cs" Link="JavdbExceptionPolicy.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\PlaylistNaming.cs" Link="PlaylistNaming.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\EmbyIntegration\EmbyLibraryIndex.cs" Link="EmbyLibraryIndex.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\EmbyIntegration\LibraryScope.cs" Link="LibraryScope.cs" />

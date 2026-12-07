@@ -31,6 +31,14 @@ public sealed class PlaylistSyncResult
 
     public string Message { get; init; } = string.Empty;
 
+    /// <summary>
+    /// 是不是「账号级」故障（封禁 / 限流 / 冷却 / 登录失效 / 配置不全）。
+    ///
+    /// 上层据此终止整轮。用异常类型判定，不用消息文本 —— 见
+    /// <c>PlaylistSyncService.IsAccountLevelFailure</c> 的说明。
+    /// </summary>
+    public bool Fatal { get; init; }
+
     public TimeSpan Duration { get; init; }
 }
 
@@ -538,11 +546,11 @@ public sealed class PlaylistSyncService
                 }
 
                 // 封禁/限流/冷却：继续跑只会加重风控，立刻收工。
-                if (result.Status == "failed" && IsFatal(result.Message))
+                if (result.Fatal)
                 {
                     report.Aborted = true;
                     report.AbortReason = result.Message;
-                    _logger.Warn($"检测到账号级风控，终止本轮：{result.Message}");
+                    _logger.Warn($"检测到账号级故障，终止本轮：{result.Message}");
                     break;
                 }
 
@@ -839,7 +847,15 @@ public sealed class PlaylistSyncService
         }
         catch (Exception ex)
         {
-            return Fail(list, playlistName, stopwatch, listState, state, ex.Message, isError: true);
+            return Fail(
+                list,
+                playlistName,
+                stopwatch,
+                listState,
+                state,
+                ex.Message,
+                isError: true,
+                fatal: IsAccountLevelFailure(ex));
         }
     }
 
@@ -873,6 +889,7 @@ public sealed class PlaylistSyncService
         var allCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var anyListFailed = false;
         var anyListTruncated = false;
+        var accountAbort = false;
         var index = 0;
 
         foreach (var list in lists)
@@ -953,8 +970,9 @@ public sealed class PlaylistSyncService
 
                 _logger.Warn($"合并模式：清单「{list.Name}」抓取失败：{ex.Message}");
 
-                if (IsFatal(ex.Message))
+                if (IsAccountLevelFailure(ex))
                 {
+                    accountAbort = true;
                     report.Aborted = true;
                     report.AbortReason = ex.Message;
                     break;
@@ -963,6 +981,28 @@ public sealed class PlaylistSyncService
         }
 
         await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+
+        // 账号级故障之后不再写库：封禁 / 限流 / 登录失效时抓到的只是半份数据，
+        // 继续匹配写入只会把这半份 push 进 Emby，并让状态页更难解释。
+        // 超时（Aborted 但不属于账号级）仍然继续写 —— 那部分数据是完整的，增量补写有价值。
+        if (accountAbort)
+        {
+            if (report.AbortReason.Length == 0)
+            {
+                report.AbortReason = "本轮已终止，未改动 Emby 播放列表。";
+            }
+
+            runState.FinishedUtc = DateTimeOffset.UtcNow;
+            runState.Status = report.ListsFailed > 0 ? "failed" : "aborted";
+            runState.Message = report.AbortReason;
+            runState.ListsSucceeded = report.ListsSucceeded;
+            runState.ListsFailed = report.ListsFailed;
+            runState.ListsSkipped = report.ListsSkipped;
+            await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+
+            _logger.Warn(report.AbortReason);
+            return report;
+        }
 
         if (allCodes.Count == 0)
         {
@@ -1328,7 +1368,8 @@ public sealed class PlaylistSyncService
         PlaylistState listState,
         SyncState state,
         string message,
-        bool isError)
+        bool isError,
+        bool fatal = false)
     {
         listState.ListId = list.Id;
         listState.ListName = list.Name;
@@ -1353,6 +1394,7 @@ public sealed class PlaylistSyncService
             ListName = list.Name,
             PlaylistName = playlistName,
             Status = isError ? "failed" : "skipped",
+            Fatal = fatal,
             Message = message,
             Duration = stopwatch.Elapsed
         };
@@ -1436,13 +1478,11 @@ public sealed class PlaylistSyncService
         }
     }
 
-    private static bool IsFatal(string message)
-    {
-        return message.Contains("封禁", StringComparison.Ordinal)
-               || message.Contains("冷却", StringComparison.Ordinal)
-               || message.Contains("限流", StringComparison.Ordinal)
-               || message.Contains("登录", StringComparison.Ordinal);
-    }
+    /// <summary>
+    /// 这个异常是否属于「账号级故障」——继续跑只会更糟，或根本不可能成功。
+    /// 判定规则集中在 <see cref="JavdbExceptionPolicy.IsAccountLevel"/>。
+    /// </summary>
+    private static bool IsAccountLevelFailure(Exception ex) => JavdbExceptionPolicy.IsAccountLevel(ex);
 
     private static IReadOnlyList<string> SplitTokens(string? value)
     {
