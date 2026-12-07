@@ -124,6 +124,37 @@ var collectionKeys = LibraryCodeKeyBuilder.Build("ABC-123 + DEF-456 合集", nul
 Check("合集标题提取多个", collectionKeys.Exact.Contains("ABC123") && collectionKeys.Exact.Contains("DEF456"),
     string.Join(",", collectionKeys.Exact));
 
+Console.WriteLine("== 搜索范围解析 ==");
+LibrarySelection.Parse("", out var invalidEmpty);
+Check("空配置 = 全库", LibrarySelection.Parse(null, out _).Count == 0 && invalidEmpty.Count == 0);
+
+var libA = Guid.Parse("11111111-1111-1111-1111-111111111111");
+var libB = Guid.Parse("22222222-2222-2222-2222-222222222222");
+var parsedScope = LibrarySelection.Parse($" {libA} ,\n{libB};{libA} ", out var invalidScope);
+Check("解析并去重", parsedScope.Count == 2 && parsedScope.Contains(libA) && parsedScope.Contains(libB),
+    string.Join(",", parsedScope));
+Check("合法输入无非法项", invalidScope.Count == 0, string.Join(",", invalidScope));
+
+LibrarySelection.Parse("movies,not-a-guid", out var invalidMixed);
+Check("非法项单独返回", invalidMixed.Count == 2, string.Join(",", invalidMixed));
+
+var badScopeConfig = new PluginConfiguration
+{
+    JavdbUsername = "u",
+    JavdbPassword = "p",
+    SearchLibraryIds = "movies"
+};
+Check("非法库 ID 报错", badScopeConfig.Validate().Any(e => e.Contains("媒体库 ID")),
+    string.Join("；", badScopeConfig.Validate()));
+
+var goodScopeConfig = new PluginConfiguration
+{
+    JavdbUsername = "u",
+    JavdbPassword = "p",
+    SearchLibraryIds = libA.ToString()
+};
+Check("合法库 ID 通过校验", goodScopeConfig.Validate().Count == 0, string.Join("；", goodScopeConfig.Validate()));
+
 Console.WriteLine("== 配置校验 ==");
 var validConfig = new PluginConfiguration
 {

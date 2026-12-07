@@ -320,7 +320,8 @@ Emby 的 `SearchTerm` 走全文检索分词：`259LUXU-1234` 会被拆成多段�
 ### 8.2 全库索引
 
 ```
-ILibraryManager.GetItemList({ IncludeItemTypes: ["Movie","Video"], Recursive: true })
+ILibraryManager.GetItemList({ IncludeItemTypes: ["Movie","Video"], Recursive: true,
+                              TopParentIds: [选中的库] })   ← 未限定范围时不带这一项
         │
         ├─ 每项取 Name / OriginalTitle / Path 文件名
         ├─ 正则扫描出所有番号片段（一个标题可含多个，如合集）
@@ -328,14 +329,23 @@ ILibraryManager.GetItemList({ IncludeItemTypes: ["Movie","Video"], Recursive: tr
         └─ exact[key] → [BaseItem]
 ```
 
+搜索范围（可选）：配置里勾选的媒体库 → `LibraryScope.Resolve` 用
+`GetVirtualFolders()` + `GetItemById(Guid)` 解析成库文件夹的 InternalId，
+查询时作为 `TopParentIds` 传入。限定范围时按库逐个查询，顺便报出每个库扫了多少项；
+未限定时一次全库查询。
+
+配置了库但一个都解析不出来时**直接抛异常**，不静默退回全库 ——
+否则用户以为在省成本，实际每轮都在扫全库。
+
 收益：
 
 - 每个目标番号 O(1) 查表，不受分词影响；
 - 不产生 N 次库查询（10 万个番号也不会打爆 Emby）；
 - 索引构建失败自动回退到 SearchTerm 搜索（可配置关闭索引）。
 
-代价：每轮同步开始时多一次全库遍历（10 万项约 1-3 秒）和约 30-50MB 内存。
+代价：每轮同步开始时多一次遍历（10 万项约 1-3 秒）和约 30-50MB 内存。
 索引里存的是 `BaseItem` 引用，不是拷贝。
+限定搜索范围后这两项都按库的实际规模线性下降 —— 只勾一个 2 万项的库，代价约为全库的五分之一。
 
 ### 8.3 归一化
 

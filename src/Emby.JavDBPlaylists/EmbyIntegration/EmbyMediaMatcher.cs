@@ -40,12 +40,19 @@ public sealed class EmbyMediaMatcher
     private readonly ILibraryManager _libraryManager;
     private readonly ILogger _logger;
     private readonly bool _verbose;
+    private readonly long[] _scopeInternalIds;
 
-    public EmbyMediaMatcher(ILibraryManager libraryManager, ILogger logger, bool verbose)
+    /// <param name="scopeInternalIds">搜索范围（库文件夹的 InternalId）；空数组 = 全库。</param>
+    public EmbyMediaMatcher(
+        ILibraryManager libraryManager,
+        ILogger logger,
+        bool verbose,
+        long[]? scopeInternalIds = null)
     {
         _libraryManager = libraryManager;
         _logger = logger;
         _verbose = verbose;
+        _scopeInternalIds = scopeInternalIds ?? Array.Empty<long>();
     }
 
     /// <summary>
@@ -136,6 +143,12 @@ public sealed class EmbyMediaMatcher
             Recursive = true,
             Limit = SearchLimit
         };
+
+        // 限定搜索范围时，Emby 只在这些库里检索，省掉无关库的命中噪音和查询时间。
+        if (_scopeInternalIds.Length > 0)
+        {
+            query.TopParentIds = _scopeInternalIds;
+        }
 
         return _libraryManager.GetItemList(query, cancellationToken) ?? Array.Empty<BaseItem>();
     }

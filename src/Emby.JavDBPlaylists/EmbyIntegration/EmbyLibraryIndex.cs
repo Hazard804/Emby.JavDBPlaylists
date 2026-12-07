@@ -52,20 +52,16 @@ public sealed class EmbyLibraryIndex
     /// <summary>
     /// 建立索引。调用方应放在 try/catch 里：索引失败要能回退到搜索匹配。
     /// </summary>
+    /// <param name="scope">搜索范围；<c>null</c> 或未限制时扫描全库。</param>
     public static EmbyLibraryIndex Build(
         ILibraryManager libraryManager,
         ILogger logger,
+        LibraryScope? scope,
         CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
 
-        var items = libraryManager.GetItemList(
-            new InternalItemsQuery
-            {
-                IncludeItemTypes = IndexedItemTypes,
-                Recursive = true
-            },
-            cancellationToken) ?? Array.Empty<BaseItem>();
+        var items = LoadItems(libraryManager, logger, scope, cancellationToken);
 
         if (items.Length > WarnItemCount)
         {
@@ -154,6 +150,97 @@ public sealed class EmbyLibraryIndex
         }
 
         return matches.Take(1).ToList();
+    }
+
+    /// <summary>
+    /// 取要建索引的媒体项。限定范围时按库逐个查询（顺便能报出每个库扫了多少项），
+    /// 未限定时一次全库查询。
+    /// </summary>
+    private static BaseItem[] LoadItems(
+        ILibraryManager libraryManager,
+        ILogger logger,
+        LibraryScope? scope,
+        CancellationToken cancellationToken)
+    {
+        if (scope is null || !scope.IsRestricted)
+        {
+            return libraryManager.GetItemList(
+                new InternalItemsQuery
+                {
+                    IncludeItemTypes = IndexedItemTypes,
+                    Recursive = true
+                },
+                cancellationToken) ?? Array.Empty<BaseItem>();
+        }
+
+        var results = new List<BaseItem>();
+        var seen = new HashSet<long>();
+
+        foreach (var folder in scope.Folders)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var items = libraryManager.GetItemList(
+                new InternalItemsQuery
+                {
+                    IncludeItemTypes = IndexedItemTypes,
+                    Recursive = true,
+                    TopParentIds = new[] { folder.InternalId }
+                },
+                cancellationToken) ?? Array.Empty<BaseItem>();
+
+            var added = 0;
+            foreach (var item in items)
+            {
+                if (seen.Add(item.InternalId))
+                {
+                    results.Add(item);
+                    added++;
+                }
+            }
+
+            logger.Info($"搜索范围：库「{folder.Name}」扫描 {items.Length} 项（新增 {added}）。");
+
+            if (items.Length == 0)
+            {
+                logger.Warn(
+                    $"库「{folder.Name}」里没有任何视频项。如果这个库本来就不放番号片，" +
+                    "把它在搜索范围里取消勾选可以更快。");
+            }
+        }
+
+        if (results.Count > 0)
+        {
+            return results.ToArray();
+        }
+
+        // 一个都没扫到，但全库能查到 → 多半是这个 Emby 版本的 TopParentIds 过滤没按预期工作。
+        // 这时静默返回空索引会让「所有番号都匹配不到」，比多扫一次全库糟糕得多，所以退回全库并告警。
+        var probe = libraryManager.GetItemList(
+            new InternalItemsQuery
+            {
+                IncludeItemTypes = IndexedItemTypes,
+                Recursive = true,
+                Limit = 1
+            },
+            cancellationToken);
+
+        if (probe is { Length: > 0 })
+        {
+            logger.Warn(
+                "搜索范围里的库都没有扫到视频项，但全库能查到媒体 —— 可能是当前 Emby 版本不支持按库过滤。" +
+                "本轮已退回全库扫描，请检查「搜索范围」勾选是否正确（或清空以搜索全库）。");
+
+            return libraryManager.GetItemList(
+                new InternalItemsQuery
+                {
+                    IncludeItemTypes = IndexedItemTypes,
+                    Recursive = true
+                },
+                cancellationToken) ?? Array.Empty<BaseItem>();
+        }
+
+        return Array.Empty<BaseItem>();
     }
 
     private static void AddKeys(

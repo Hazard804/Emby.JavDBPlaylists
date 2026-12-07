@@ -71,6 +71,24 @@
                     align-items: center;
                     margin-top: 0.6em;
                 }
+
+                #JavdbPlaylistsConfigPage .jp-library-list {
+                    display: grid;
+                    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+                    gap: 0.2em 1.2em;
+                    margin: 0.6em 0 0.2em;
+                }
+
+                #JavdbPlaylistsConfigPage .jp-library-list label {
+                    display: flex;
+                    align-items: center;
+                    gap: 0.4em;
+                    line-height: 1.6;
+                }
+
+                #JavdbPlaylistsConfigPage .jp-library-list .jp-note {
+                    margin: 0;
+                }
             </style>
 
             <div class="jp-section">
@@ -291,6 +309,35 @@
 
             <div class="jp-section">
                 <div class="sectionTitleContainer flex align-items-center">
+                    <h2 class="sectionTitle">搜索范围</h2>
+                </div>
+
+                <div class="fieldDescription">
+                    只在勾选的媒体库里建索引 / 搜索番号，降低全库扫描的成本。
+                    <strong>全部不勾 = 搜索全库</strong>。番号片通常只放在一两个库里，
+                    限定后索引构建更快、内存更省。
+                </div>
+
+                <div id="libraryList" class="jp-library-list">
+                    <span class="jp-note">读取媒体库…</span>
+                </div>
+
+                <div class="jp-actions">
+                    <button is="emby-button" type="button" class="raised" id="btnLibraryAll">
+                        <span>全选</span>
+                    </button>
+                    <button is="emby-button" type="button" class="raised" id="btnLibraryNone">
+                        <span>清空</span>
+                    </button>
+                    <button is="emby-button" type="button" class="raised" id="btnLibraryReload">
+                        <span>刷新列表</span>
+                    </button>
+                    <span id="libraryScopeHint" class="jp-note"></span>
+                </div>
+            </div>
+
+            <div class="jp-section">
+                <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">运行</h2>
                 </div>
 
@@ -378,6 +425,7 @@
             var pluginId = '6f1c8a52-9b3e-4d7a-9c21-3a5f8e2d4b70';
             var listSourceNames = ['Collected', 'Mine', 'Both', 'Manual'];
             var updateModeNames = ['Incremental', 'Rebuild'];
+            var libraryListLoaded = false;
 
             function $(id) {
                 return document.querySelector('#' + id);
@@ -461,6 +509,7 @@
                     setChecked('chkVerboseLog', config.VerboseMatchingLog);
                     setValue('txtMaxRunMinutes', config.MaxRunMinutes);
                     setValue('txtAbortAfterFailures', config.AbortAfterConsecutiveFailures);
+                    loadLibraries(config.SearchLibraryIds);
                     Dashboard.hideLoadingMsg();
                 });
             }
@@ -500,6 +549,11 @@
                     config.MaxRunMinutes = getInt('txtMaxRunMinutes', 240);
                     config.AbortAfterConsecutiveFailures = getInt('txtAbortAfterFailures', 3);
 
+                    // 媒体库列表没读到时不要覆盖，避免把已有范围清空。
+                    if (libraryListLoaded) {
+                        config.SearchLibraryIds = collectLibraryIds().join(',');
+                    }
+
                     ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
                         Dashboard.processPluginConfigurationUpdateResult(result);
                         loadStatus();
@@ -518,6 +572,108 @@
                 } catch (e) {
                     return value;
                 }
+            }
+
+            // ── 搜索范围（媒体库勾选） ──────────────────────────────────────
+
+            var collectionTypeLabels = {
+                movies: '电影',
+                tvshows: '剧集',
+                music: '音乐',
+                homevideos: '家庭视频',
+                musicvideos: 'MV',
+                boxsets: '合集',
+                books: '图书',
+                mixed: '混合',
+                playlists: '播放列表'
+            };
+
+            function loadLibraries(savedIds) {
+                var box = $('libraryList');
+                libraryListLoaded = false;
+                box.innerHTML = '<span class="jp-note">读取媒体库…</span>';
+
+                ApiClient.getJSON(ApiClient.getUrl('Library/VirtualFolders')).then(function (folders) {
+                    libraryListLoaded = true;
+                    renderLibraries(folders || [], savedIds || '');
+                }, function () {
+                    // 列表没读到就不要在保存时覆盖配置，否则会把已有的搜索范围清空。
+                    box.innerHTML = '<span class="jp-warn">读取媒体库失败。请确认当前账号是管理员。' +
+                        '（保存时不会改动搜索范围）</span>';
+                });
+            }
+
+            function renderLibraries(folders, savedIds) {
+                var selected = {};
+                String(savedIds).split(/[,\s;]+/).forEach(function (id) {
+                    if (id) {
+                        selected[id.toLowerCase()] = true;
+                    }
+                });
+
+                var box = $('libraryList');
+                if (!folders.length) {
+                    box.innerHTML = '<span class="jp-note">Emby 里还没有任何媒体库。</span>';
+                    updateLibraryHint(0, 0);
+                    return;
+                }
+
+                var known = {};
+                var html = folders.map(function (folder) {
+                    var id = String(folder.ItemId || '').toLowerCase();
+                    if (!id) {
+                        return '';
+                    }
+
+                    known[id] = true;
+                    var typeLabel = collectionTypeLabels[folder.CollectionType] || folder.CollectionType || '未知';
+                    return '<label><input type="checkbox" is="emby-checkbox" value="' + id + '"' +
+                        (selected[id] ? ' checked' : '') + ' />' +
+                        '<span>' + escapeHtml(folder.Name || id) +
+                        ' <span class="jp-note">' + escapeHtml(typeLabel) + '</span></span></label>';
+                }).join('');
+
+                var missing = Object.keys(selected).filter(function (id) {
+                    return !known[id];
+                }).length;
+
+                box.innerHTML = html + (missing > 0
+                    ? '<div class="jp-warn" style="grid-column:1/-1;">有 ' + missing +
+                      ' 个已保存的库在 Emby 里找不到（可能已被删除），保存后会从配置里移除。</div>'
+                    : '');
+
+                updateLibraryHint(countSelectedLibraries(), folders.length);
+            }
+
+            function libraryCheckboxes() {
+                return Array.prototype.slice.call(
+                    $('libraryList').querySelectorAll('input[type="checkbox"]'));
+            }
+
+            function countSelectedLibraries() {
+                return libraryCheckboxes().filter(function (el) { return el.checked; }).length;
+            }
+
+            function collectLibraryIds() {
+                return libraryCheckboxes()
+                    .filter(function (el) { return el.checked; })
+                    .map(function (el) { return el.value; });
+            }
+
+            function setAllLibraries(flag) {
+                libraryCheckboxes().forEach(function (el) { el.checked = flag; });
+                updateLibraryHint(countSelectedLibraries(), libraryCheckboxes().length);
+            }
+
+            function updateLibraryHint(selectedCount, total) {
+                var hint = $('libraryScopeHint');
+                if (!hint) {
+                    return;
+                }
+
+                hint.textContent = selectedCount === 0
+                    ? '当前：搜索全库（共 ' + total + ' 个）'
+                    : '当前：' + selectedCount + ' / ' + total + ' 个库';
             }
 
             function loadStatus() {
@@ -636,6 +792,11 @@
             });
             $('btnTestConnection').addEventListener('click', testConnection);
             $('btnRefreshStatus').addEventListener('click', loadStatus);
+            $('btnLibraryAll').addEventListener('click', function () { setAllLibraries(true); });
+            $('btnLibraryNone').addEventListener('click', function () { setAllLibraries(false); });
+            $('btnLibraryReload').addEventListener('click', function () {
+                loadLibraries(collectLibraryIds().join(','));
+            });
 
             loadConfig();
             loadStatus();

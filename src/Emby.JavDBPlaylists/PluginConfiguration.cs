@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using Emby.JavDBPlaylists.Sync;
 using MediaBrowser.Model.Plugins;
 
 namespace Emby.JavDBPlaylists;
@@ -135,6 +137,12 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public bool UseLibraryIndex { get; set; } = true;
 
+    /// <summary>
+    /// 只在指定的 Emby 媒体库里搜索（VirtualFolder 的 ItemId，逗号/换行分隔；留空 = 全库）。
+    /// 库越少，建索引和查询的范围越小 —— 番号片通常只放在一两个库里。
+    /// </summary>
+    public string SearchLibraryIds { get; set; } = string.Empty;
+
     /// <summary>Emby 库搜索并发数（仅索引构建失败、回退搜索时生效）。</summary>
     public int EmbySearchConcurrency { get; set; } = 4;
 
@@ -221,6 +229,14 @@ public class PluginConfiguration : BasePluginConfiguration
         if (BannedCooldownMinutes < RateLimitCooldownMinutes)
         {
             errors.Add("封禁冷却时间不应短于普通限流冷却时间。");
+        }
+
+        LibrarySelection.Parse(SearchLibraryIds, out var invalidLibraryIds);
+        if (invalidLibraryIds.Count > 0)
+        {
+            errors.Add(
+                $"搜索范围里有 {invalidLibraryIds.Count} 项不是合法的媒体库 ID（应为 GUID）：" +
+                string.Join(", ", invalidLibraryIds.Take(3)));
         }
 
         return errors;

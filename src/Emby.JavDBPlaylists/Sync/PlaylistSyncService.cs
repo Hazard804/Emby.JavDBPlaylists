@@ -136,7 +136,19 @@ public sealed class PlaylistSyncService
             TimeSpan.FromMinutes(config.RateLimitCooldownMinutes),
             TimeSpan.FromMinutes(config.BannedCooldownMinutes));
 
-        var matcher = new EmbyMediaMatcher(_libraryManager, _logger, config.VerboseMatchingLog);
+        // 搜索范围：只在用户勾选的媒体库里建索引 / 搜索。
+        // 配置了库但一个都解析不出来时抛配置异常 —— 静默退回全库会让「省成本」失效。
+        LibraryScope scope;
+        try
+        {
+            scope = LibraryScope.Resolve(config.SearchLibraryIds, _libraryManager, _logger);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new JavdbConfigurationException(ex.Message);
+        }
+
+        var matcher = new EmbyMediaMatcher(_libraryManager, _logger, config.VerboseMatchingLog, scope.InternalIds);
 
         // 全库索引：一次拉全库建键表，之后每个番号 O(1) 查表。
         // 失败不致命 —— 回退到逐个 SearchTerm 搜索（结果仍按标题边界校验）。
@@ -145,7 +157,7 @@ public sealed class PlaylistSyncService
         {
             try
             {
-                libraryIndex = EmbyLibraryIndex.Build(_libraryManager, _logger, cancellationToken);
+                libraryIndex = EmbyLibraryIndex.Build(_libraryManager, _logger, scope, cancellationToken);
             }
             catch (OperationCanceledException)
             {
