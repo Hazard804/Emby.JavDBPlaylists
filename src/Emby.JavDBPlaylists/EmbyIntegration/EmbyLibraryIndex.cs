@@ -85,6 +85,7 @@ public sealed class EmbyLibraryIndex
         int pageCount,
         int duplicateCount,
         int outOfScopeCount,
+        int queryFailureCount,
         bool scopeFiltered,
         TimeSpan buildDuration)
     {
@@ -95,6 +96,7 @@ public sealed class EmbyLibraryIndex
         PageCount = pageCount;
         DuplicateCount = duplicateCount;
         OutOfScopeCount = outOfScopeCount;
+        QueryFailureCount = queryFailureCount;
         ScopeFiltered = scopeFiltered;
         BuildDuration = buildDuration;
     }
@@ -116,6 +118,16 @@ public sealed class EmbyLibraryIndex
 
     /// <summary>扫到但不在所选库路径下的项数（0 且限定了范围时，说明 TopParentIds 生效）。</summary>
     public int OutOfScopeCount { get; }
+
+    /// <summary>
+    /// 页查询失败的次数（&gt;0 说明本轮索引可能残缺）。
+    ///
+    /// 这个数字必须暴露出来：扫描内部把异常吃掉继续跑，是「整轮零命中却报成功」的根源。
+    /// </summary>
+    public int QueryFailureCount { get; }
+
+    /// <summary>索引是否可能残缺（有页查询失败过）。</summary>
+    public bool Degraded => QueryFailureCount > 0;
 
     /// <summary>true = 结果已按库路径过滤（TopParentIds 没把范围收紧时）。</summary>
     public bool ScopeFiltered { get; }
@@ -166,10 +178,63 @@ public sealed class EmbyLibraryIndex
 
         try
         {
-            var index = Scan(libraryManager, logger, scope, effectivePageSize, effectiveDelay, cancellationToken, out var expectedTotal);
+            var index = Scan(
+                libraryManager,
+                logger,
+                scope,
+                effectivePageSize,
+                effectiveDelay,
+                cancellationToken,
+                out var expectedTotal,
+                out var pageFailures);
 
-            // 分页依赖「同一查询多次执行结果稳定」。个别改版服务器上做不到，
-            // 于是会出现「去重后数量对不上总数」的情况 —— 这时宁可多占内存也不能漏番号，退回一次性全量扫描。
+            // ① 页查询失败 = 索引可能残缺，而残缺索引不会报错，只会让「未扫到的那部分番号」
+            //    全部被判定为未命中。所以先原样重扫一次（Emby 的库查询偶发锁表 / 超时）。
+            if (pageFailures > 0)
+            {
+                var firstScan = index;
+                var firstFailures = pageFailures;
+
+                logger.Warn(
+                    $"Emby 库索引有 {pageFailures} 页查询失败（已扫到 {index.ScannedCount} 项），" +
+                    "可能是库正忙；立刻重扫一次。");
+
+                var secondScan = Scan(
+                    libraryManager,
+                    logger,
+                    scope,
+                    effectivePageSize,
+                    effectiveDelay,
+                    cancellationToken,
+                    out expectedTotal,
+                    out pageFailures);
+
+                if (secondScan.ScannedCount >= firstScan.ScannedCount)
+                {
+                    index = secondScan;
+                }
+                else
+                {
+                    // 重扫反而更差（库直接不可用了）：保留第一次扫到的部分，不能把已有成果丢掉。
+                    logger.Warn(
+                        $"重扫只扫到 {secondScan.ScannedCount} 项（第一次 {firstScan.ScannedCount} 项），" +
+                        "保留第一次的结果。");
+
+                    index = firstScan;
+                    pageFailures = firstFailures;
+                }
+
+                if (pageFailures > 0)
+                {
+                    logger.Warn(
+                        $"重扫仍有 {pageFailures} 页查询失败。本轮索引可能残缺：" +
+                        "未扫到的番号会被当成「Emby 里没有」，相关清单会显示全部未命中。");
+                }
+            }
+
+            // ② 分页依赖「同一查询多次执行结果稳定」。个别改版服务器上做不到，
+            //    于是会出现「去重后数量对不上总数」的情况 —— 这时宁可多占内存也不能漏番号，
+            //    退回一次性全量扫描（同样只在新结果更完整时才采用）。
             var uniqueScanned = index.ScannedCount - index.DuplicateCount;
             if (effectivePageSize > 0 &&
                 expectedTotal > 0 &&
@@ -179,11 +244,31 @@ public sealed class EmbyLibraryIndex
                     $"分页扫描只拿到 {uniqueScanned}/{expectedTotal} 项，疑似该 Emby 版本分页顺序不稳定；" +
                     "改为一次性全量扫描重建索引（峰值内存会升高）。");
 
-                index = Scan(libraryManager, logger, scope, 0, 0, cancellationToken, out _);
+                var fullScan = Scan(
+                    libraryManager,
+                    logger,
+                    scope,
+                    0,
+                    0,
+                    cancellationToken,
+                    out _,
+                    out var fullFailures);
+
+                if (fullScan.ScannedCount > index.ScannedCount)
+                {
+                    index = fullScan;
+                    pageFailures = fullFailures;
+                }
+                else
+                {
+                    logger.Warn(
+                        $"一次性全量扫描只拿到 {fullScan.ScannedCount} 项，不如分页结果（{index.ScannedCount} 项），保留分页结果。");
+                }
             }
 
-            // 限定范围却一项都没扫到：多半是这个版本不认 TopParentIds（或库 ID 解析错了）。
-            // 静默返回空索引会让「所有番号都匹配不到」，比多扫一次全库糟糕得多 —— 退回全库 + 路径过滤。
+            // ③ 限定范围却一项都没扫到：多半是这个版本不认 TopParentIds（或库 ID 解析错了）。
+            //    静默返回空索引会让「所有番号都匹配不到」，比多扫一次全库糟糕得多 ——
+            //    退回全库 + 路径过滤。
             if (index.ScannedCount == 0 && scope is { IsRestricted: true })
             {
                 logger.Warn(
@@ -197,6 +282,7 @@ public sealed class EmbyLibraryIndex
                     effectiveDelay,
                     cancellationToken,
                     out _,
+                    out pageFailures,
                     ignoreTopParentIds: true);
             }
 
@@ -271,11 +357,13 @@ public sealed class EmbyLibraryIndex
         int pageDelayMs,
         CancellationToken cancellationToken,
         out int expectedTotal,
+        out int pageFailures,
         bool ignoreTopParentIds = false)
     {
         var stopwatch = Stopwatch.StartNew();
 
         expectedTotal = 0;
+        pageFailures = 0;
 
         var single = new Dictionary<string, long>(StringComparer.Ordinal);
         var multi = new Dictionary<string, long[]>(StringComparer.Ordinal);
@@ -343,6 +431,7 @@ public sealed class EmbyLibraryIndex
             }
             catch (Exception ex)
             {
+                pageFailures++;
                 logger.Warn($"Emby 库索引查询第 {pages + 1} 页失败：{ex.Message}");
                 break;
             }
@@ -512,6 +601,7 @@ public sealed class EmbyLibraryIndex
             pages,
             duplicates,
             outOfScope,
+            pageFailures,
             filtered,
             stopwatch.Elapsed);
     }

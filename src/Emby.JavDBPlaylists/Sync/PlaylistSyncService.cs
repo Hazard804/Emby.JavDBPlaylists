@@ -612,11 +612,12 @@ public sealed class PlaylistSyncService
             // 索引（以及扫描期间的临时对象）到这里一定不再需要：
             // 显式丢掉引用再回收一次，否则 Emby 进程的内存会一直停在峰值上。
             // 有人正在播放时不阻塞进程（只做后台回收），避免一次 GC 停顿变成播放卡顿。
-            var indexBuilt = indexProvider.Built;
+            // 用 Scanned 而不是 Built：扫到 0 项时索引会被丢弃，但那一轮的内存同样要收。
+            var indexScanned = indexProvider.Scanned;
             var canPause = indexProvider.CanPauseForGc();
             indexProvider.Release();
 
-            if (indexBuilt)
+            if (indexScanned)
             {
                 MemoryTrim.Collect(_logger, "本轮同步结束", canPause);
             }

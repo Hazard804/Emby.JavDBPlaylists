@@ -1,10 +1,15 @@
+using System.Reflection;
 using System.Text.RegularExpressions;
 using Emby.JavDBPlaylists;
+using Emby.JavDBPlaylists.EmbyIntegration;
 using Emby.JavDBPlaylists.Javdb;
 using Emby.JavDBPlaylists.Logging;
 using Emby.JavDBPlaylists.MultiUser;
 using Emby.JavDBPlaylists.Sync;
 using Emby.JavDBPlaylists.Updater;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Querying;
 
 var failures = 0;
 var total = 0;
@@ -445,6 +450,50 @@ Check("EnterCooldown 生效", wasCooling);
 Check("ClearCooldown 解除冷却", !limiterForTest.IsCoolingDown);
 Check("ClearCooldown 记录登录成功时间", limiterForTest.LastLoginSuccessUtc > loginTimeBefore);
 
+Console.WriteLine("== 索引构建：页查询失败不能静默降级 ==");
+{
+    // ① 全程失败：索引为空，且必须标记残缺；Provider 必须把它当成「不可用」回退逐条搜索。
+    //    这正是「Emby 库忙一下 → 整轮零命中 → 全部清单跳过 → 报 success」那条路径。
+    var (lmDead, proxyDead) = BuildFakeLibrary(300);
+    proxyDead.FailCalls = Enumerable.Range(1, 200).ToHashSet();
+
+    var indexDead = EmbyLibraryIndex.Build(lmDead, SilentLogger.Instance, null, 100, 0, CancellationToken.None);
+    Check("全部页失败时索引为空", indexDead.ScannedCount == 0, indexDead.ScannedCount.ToString());
+    Check("全部页失败标记为残缺", indexDead.Degraded, indexDead.QueryFailureCount.ToString());
+
+    var providerDead = new LibraryIndexProvider(
+        lmDead, SilentLogger.Instance, LibraryScope.All, true, 100, 0, () => false);
+    var providedDead = providerDead.Get(CancellationToken.None);
+    Check("空索引按不可用处理（调用方会回退逐条搜索）", providedDead is null);
+    Check("扫过库的内存仍需收尾回收", providerDead.Scanned);
+    providerDead.Release();
+
+    // ② 首轮失败、第二轮成功：Build 内部要重扫一次，索引完整且不再标记残缺。
+    var (lmRetry, proxyRetry) = BuildFakeLibrary(300);
+    proxyRetry.FailCalls = new HashSet<int> { 1 }; // 第一轮第一页就挂，break
+
+    var indexRetry = EmbyLibraryIndex.Build(lmRetry, SilentLogger.Instance, null, 100, 0, CancellationToken.None);
+    Check("重扫后索引完整", indexRetry.ScannedCount == 300, indexRetry.ScannedCount.ToString());
+    Check("重扫后不再标记残缺", !indexRetry.Degraded, indexRetry.QueryFailureCount.ToString());
+    Check("重扫后能正常命中", indexRetry.Match("SSIS-0100", true).Count > 0);
+
+    // ③ 中途失败、重扫与全量兜底都失败：必须保留第一次扫到的部分（残缺但非空），
+    //    不能因为重扫更差就把已有成果丢掉，也不能因此改走逐条搜索。
+    //    1000 项 / 500 每页 = 2 页；第 2 页挂 → 重扫第 1 页挂 → 全量兜底也挂。
+    var (lmPartial, proxyPartial) = BuildFakeLibrary(1000);
+    proxyPartial.FailCalls = new HashSet<int> { 2, 3, 4 };
+
+    var indexPartial = EmbyLibraryIndex.Build(lmPartial, SilentLogger.Instance, null, 500, 0, CancellationToken.None);
+    Check("中途失败仍保留已扫到的项", indexPartial.ScannedCount == 500, indexPartial.ScannedCount.ToString());
+    Check("中途失败时标记残缺", indexPartial.Degraded, indexPartial.QueryFailureCount.ToString());
+
+    var providerPartial = new LibraryIndexProvider(
+        lmPartial, SilentLogger.Instance, LibraryScope.All, true, 500, 0, () => false);
+    var providedPartial = providerPartial.Get(CancellationToken.None);
+    Check("残缺但非空的索引仍然使用", providedPartial is not null);
+    providerPartial.Release();
+}
+
 Console.WriteLine("== 播放列表命名 ==");
 CheckEqual(
     "模板含 {user}",
@@ -771,6 +820,25 @@ static bool Throws(Action action)
     }
 }
 
+/// <summary>
+/// 造一个假的 Emby 库（只实现 GetItemsResult，其余成员不会被走到）。
+/// 用 DispatchProxy 而不是手写空实现：ILibraryManager 成员太多，手写会随 SDK 升级而崩。
+/// </summary>
+static (ILibraryManager Manager, FakeLibraryManager Proxy) BuildFakeLibrary(int count)
+{
+    var items = new List<BaseItem>(count);
+    for (var i = 0; i < count; i++)
+    {
+        items.Add(new FakeItem(i + 1, $"SSIS-{i:0000}", $"/media/lib1/SSIS-{i}/SSIS-{i:0000}.mp4"));
+    }
+
+    var manager = DispatchProxy.Create<ILibraryManager, FakeLibraryManager>();
+    var proxy = (FakeLibraryManager)(object)manager;
+    proxy.All = items;
+
+    return (manager, proxy);
+}
+
 var directCfg = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", UpdateCheckMode = "direct" };
 Check("direct 模式合法", directCfg.Validate().Count == 0, string.Join("；", directCfg.Validate()));
 
@@ -806,3 +874,52 @@ Console.WriteLine(failures == 0
     : $"失败 {failures} / {total} 项。");
 
 return failures == 0 ? 0 : 1;
+
+// ── 索引测试用的假 Emby 库 ────────────────────────────────────────────────
+
+internal sealed class FakeItem : BaseItem
+{
+    public FakeItem(long id, string name, string path)
+    {
+        InternalId = id;
+        Name = name;
+        Path = path;
+    }
+}
+
+/// <summary>
+/// 只实现 <c>GetItemsResult</c> 的假 <see cref="ILibraryManager"/>。
+/// <see cref="FailCalls"/> 里的调用序号会抛异常，用来模拟「库正忙 / 锁表」。
+/// </summary>
+internal class FakeLibraryManager : DispatchProxy
+{
+    public List<BaseItem> All = new();
+
+    public HashSet<int> FailCalls = new();
+
+    public int Calls;
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        if (targetMethod?.Name == "GetItemsResult" &&
+            args is { Length: >= 1 } &&
+            args[0] is InternalItemsQuery query)
+        {
+            Calls++;
+            if (FailCalls.Contains(Calls))
+            {
+                throw new InvalidOperationException("database is locked");
+            }
+
+            var offset = query.StartIndex ?? 0;
+            var limit = query.Limit ?? All.Count;
+            var page = All.Skip(offset).Take(limit).ToArray();
+
+            return new QueryResult<BaseItem> { Items = page, TotalRecordCount = All.Count };
+        }
+
+        return targetMethod?.ReturnType.IsValueType == true
+            ? Activator.CreateInstance(targetMethod.ReturnType)
+            : null;
+    }
+}
