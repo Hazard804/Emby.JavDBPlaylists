@@ -31,8 +31,9 @@
 
 ### 2.1 直接使用编译好的 DLL
 
-1. 取 `dist/JavDBPlaylists/Emby.JavDBPlaylists.dll`。
-2. 复制到 Emby 插件目录：
+1. 从 [Releases](https://github.com/Hazard804/Emby.JavDBPlaylists/releases/latest) 下载
+   `JavDBPlaylists.zip`（或单个 `Emby.JavDBPlaylists.dll`）并解压。
+2. 复制到 Emby 插件目录，**文件夹名保持 `JavDBPlaylists`**：
    - Windows：`%AppData%\Emby-Server\programdata\plugins\JavDBPlaylists\`
    - Linux：`/var/lib/emby/plugins/JavDBPlaylists/`
    - Docker：`/config/plugins/JavDBPlaylists/`
