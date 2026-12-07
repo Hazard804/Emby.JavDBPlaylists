@@ -65,18 +65,50 @@ Console.WriteLine("== 带数字前缀的片商番号 ==");
 Check("259LUXU-1234 解析", VideoCodeMatcher.TryParse("259LUXU-1234", out var pLuxu)
     && pLuxu.Prefix == "259LUXU" && pLuxu.Number == "1234", pLuxu.Prefix + "/" + pLuxu.Number);
 Check("259LUXU 别名", pLuxu.AliasKey == "LUXU1234", pLuxu.AliasKey);
+Check("259LUXU 别名主键", pLuxu.AliasPrimaryKey == "LUXU1234", pLuxu.AliasPrimaryKey);
 Check("1PONDO-123456 解析", VideoCodeMatcher.TryParse("1PONDO-123456", out var pPondo)
     && pPondo.Prefix == "1PONDO" && pPondo.Number == "123456");
 Check("1PONDO 别名", pPondo.AliasKey == "PONDO123456", pPondo.AliasKey);
 Check("T28 无别名", VideoCodeMatcher.TryParse("T28-123", out var pT28) && pT28.AliasKey == string.Empty, pT28.AliasKey);
+Check("FC2 无别名", VideoCodeMatcher.TryParse("FC2-PPV-1234567", out var pFc2) && pFc2.AliasKey == string.Empty, pFc2.AliasKey);
 Check("259LUXU 精确匹配", VideoCodeMatcher.Score("259LUXU-1234", "259LUXU-1234.mp4") >= 85);
 Check("259LUXU 无分隔匹配", VideoCodeMatcher.Score("259LUXU-1234", "259LUXU1234.mkv") >= 85);
-Check("259LUXU 无前缀不靠 Score 兜底", VideoCodeMatcher.Score("259LUXU-1234", "LUXU-1234.mp4") == 0);
+
+// 核心用例：源站写 259LUXU-1234，文件名写成 LUXU-1234 —— 必须能命中。
+Check("259LUXU 匹配无前缀写法", VideoCodeMatcher.Score("259LUXU-1234", "LUXU-1234.mp4") > 0,
+    VideoCodeMatcher.Score("259LUXU-1234", "LUXU-1234.mp4").ToString());
+Check("259LUXU 匹配无前缀无分隔", VideoCodeMatcher.Score("259LUXU-1234", "luxu1234.mkv") > 0);
+Check("259LUXU 分片匹配无前缀", VideoCodeMatcher.Score("259LUXU-1234C", "LUXU-1234-C.mp4") > 0);
+Check("1PONDO 匹配无前缀", VideoCodeMatcher.Score("1PONDO-123456", "PONDO-123456.mp4") > 0);
+
+// 反向保护：不同数字前缀的同号作品绝不能互相命中（这是「去前缀」最容易出事的地方）。
+Check("259LUXU 不认 300LUXU", VideoCodeMatcher.Score("259LUXU-1234", "300LUXU-1234.mp4") == 0);
+Check("259LUXU 不认 300LUXU 无分隔", VideoCodeMatcher.Score("259LUXU-1234", "300LUXU1234.mkv") == 0);
+Check("LUXU 目标遇到 300LUXU 也不认", VideoCodeMatcher.Score("LUXU-1234", "300LUXU-1234.mp4") == 0);
+
+Console.WriteLine("== 索引查表键 ==");
+var luxuLookups = VideoCodeMatcher.BuildLookupKeys("259LUXU-1234");
+Check("无分片时查表两档", luxuLookups.Count == 2, string.Join(",", luxuLookups.Select(k => k.Key)));
+Check("首查完整番号", luxuLookups[0].Key == "259LUXU1234" && luxuLookups[0].Score == 100, luxuLookups[0].Key);
+Check("含去前缀键", luxuLookups.Any(k => k.Key == "LUXU1234"), string.Join(",", luxuLookups.Select(k => k.Key)));
+
+var suffixLookups = VideoCodeMatcher.BuildLookupKeys("259LUXU-1234C");
+Check("带分片先查完整", suffixLookups[0].Key == "259LUXU1234C", suffixLookups[0].Key);
+Check("带分片再查主键", suffixLookups.Any(k => k.Key == "259LUXU1234"), string.Join(",", suffixLookups.Select(k => k.Key)));
+Check("带分片查去前缀完整", suffixLookups.Any(k => k.Key == "LUXU1234C"), string.Join(",", suffixLookups.Select(k => k.Key)));
+Check("带分片查去前缀主键", suffixLookups.Any(k => k.Key == "LUXU1234"), string.Join(",", suffixLookups.Select(k => k.Key)));
+
+var plainLookups = VideoCodeMatcher.BuildLookupKeys("SSIS-001");
+Check("无数字前缀只有一个键", plainLookups.Count == 1 && plainLookups[0].Key == "SSIS001",
+    string.Join(",", plainLookups.Select(k => k.Key)));
+Check("非法番号无查表键", VideoCodeMatcher.BuildLookupKeys("").Count == 0);
 
 Console.WriteLine("== 库索引键提取 ==");
 var luxuKeys = LibraryCodeKeyBuilder.Build("259LUXU-1234", null, "/media/259LUXU-1234.mp4");
 Check("精确键含完整番号", luxuKeys.Exact.Contains("259LUXU1234"), string.Join(",", luxuKeys.Exact));
-Check("别名键含去数字前缀", luxuKeys.Aliases.Contains("LUXU1234"), string.Join(",", luxuKeys.Aliases));
+
+var shortKeys = LibraryCodeKeyBuilder.Build("LUXU-1234", null, "/media/LUXU-1234.mp4");
+Check("短写法被索引", shortKeys.Exact.Contains("LUXU1234"), string.Join(",", shortKeys.Exact));
 
 var splitKeys = LibraryCodeKeyBuilder.Build("ABC-123-C", null, null);
 Check("分片完整键", splitKeys.Exact.Contains("ABC123C"), string.Join(",", splitKeys.Exact));

@@ -29,7 +29,10 @@ public sealed class PlaylistWriteResult
     /// <summary>本次希望存在于列表里的条目数。</summary>
     public int RequestedCount { get; }
 
-    /// <summary>实际新增的条目数（重建模式下等于 RequestedCount）。</summary>
+    /// <summary>
+    /// 本轮提交的条目数：重建模式下等于 Emby 实际加入数；
+    /// 增量模式下是提交数（Emby 内部会去重，实际新增可能更少）。
+    /// </summary>
     public int AddedCount { get; }
 
     public bool Rebuilt { get; }
@@ -69,6 +72,10 @@ public sealed class EmbyPlaylistWriter
     private readonly ILogger _logger;
     private readonly string _ownerUser;
 
+    /// <summary>播放列表清单缓存：一轮同步里清单数量可能几十个，每次都全库查一遍太浪费。</summary>
+    private readonly object _cacheSync = new();
+    private List<ExistingPlaylist>? _cache;
+
     public EmbyPlaylistWriter(
         ILibraryManager libraryManager,
         IPlaylistManager playlistManager,
@@ -83,8 +90,16 @@ public sealed class EmbyPlaylistWriter
         _ownerUser = ownerUser ?? string.Empty;
     }
 
-    /// <summary>列出库里所有播放列表。</summary>
+    /// <summary>列出库里所有播放列表（进程内缓存，创建/删除后同步更新）。</summary>
     public IReadOnlyList<ExistingPlaylist> ListPlaylists()
+    {
+        lock (_cacheSync)
+        {
+            return _cache ??= QueryPlaylists();
+        }
+    }
+
+    private List<ExistingPlaylist> QueryPlaylists()
     {
         var items = _libraryManager.GetItemList(new InternalItemsQuery
         {
@@ -143,23 +158,55 @@ public sealed class EmbyPlaylistWriter
 
         if (existing is null)
         {
-            var request = new PlaylistCreationRequest
-            {
-                Name = name,
-                ItemIdList = distinctIds,
-                User = owner,
-                MediaType = "Video",
-                IsPublic = false
-            };
+            PlaylistWriteResult? outcome = null;
 
-            var result = await _playlistManager.CreatePlaylist(request).ConfigureAwait(false);
-            if (result is null || string.IsNullOrWhiteSpace(result.Id))
+            // 删除后立刻同名创建时，Emby 偶发还认为旧名字存在（删除是异步落库的）。
+            // 重试一次比让整轮同步失败划算。
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                try
+                {
+                    var request = new PlaylistCreationRequest
+                    {
+                        Name = name,
+                        ItemIdList = distinctIds,
+                        User = owner,
+                        MediaType = "Video",
+                        IsPublic = false
+                    };
+
+                    var result = await _playlistManager.CreatePlaylist(request).ConfigureAwait(false);
+                    if (result is null || string.IsNullOrWhiteSpace(result.Id))
+                    {
+                        throw new InvalidOperationException($"Emby 未能创建播放列表「{name}」。");
+                    }
+
+                    outcome = new PlaylistWriteResult(result.Id, name, distinctIds.Length, result.ItemAddedCount, true);
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (attempt == 1)
+                {
+                    _logger.Warn($"创建播放列表「{name}」失败，1.2 秒后重试一次：{ex.Message}");
+                    await Task.Delay(TimeSpan.FromMilliseconds(1200), cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            if (outcome is null)
             {
                 throw new InvalidOperationException($"Emby 未能创建播放列表「{name}」。");
             }
 
-            _logger.Info($"已创建播放列表「{name}」，加入 {result.ItemAddedCount} 项。");
-            return new PlaylistWriteResult(result.Id, name, distinctIds.Length, result.ItemAddedCount, true);
+            lock (_cacheSync)
+            {
+                _cache?.Add(new ExistingPlaylist(outcome.PlaylistId, name, 0));
+            }
+
+            _logger.Info($"已创建播放列表「{name}」，加入 {outcome.AddedCount} 项。");
+            return outcome;
         }
 
         // 增量：Emby 内部会按 item id 去重，重复调用不会产生重复条目。
@@ -168,7 +215,7 @@ public sealed class EmbyPlaylistWriter
                 cancellationToken)
             .ConfigureAwait(false);
 
-        _logger.Info($"已向播放列表「{name}」追加 {distinctIds.Length} 项（增量模式，已有条目保持不变）。");
+        _logger.Info($"已向播放列表「{name}」提交 {distinctIds.Length} 项（增量模式，已有条目保持不变）。");
         return new PlaylistWriteResult(existing.Id, name, distinctIds.Length, distinctIds.Length, false);
     }
 
@@ -196,6 +243,11 @@ public sealed class EmbyPlaylistWriter
             throw new InvalidOperationException(
                 $"删除播放列表「{playlist.Name}」失败：{ex.Message}",
                 ex);
+        }
+
+        lock (_cacheSync)
+        {
+            _cache?.RemoveAll(p => p.InternalId == playlist.InternalId);
         }
     }
 

@@ -87,6 +87,9 @@ public sealed class SyncStateStore
         PropertyNameCaseInsensitive = true
     };
 
+    /// <summary>不带 BOM：JSON 规范不允许 BOM，某些编辑器会因此直接报解析错误。</summary>
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
     private readonly string _filePath;
     private readonly ILogger _logger;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -135,7 +138,7 @@ public sealed class SyncStateStore
             var json = JsonSerializer.Serialize(state, SerializerOptions);
             var tempPath = _filePath + ".tmp";
 
-            await File.WriteAllTextAsync(tempPath, json, Encoding.UTF8, cancellationToken)
+            await File.WriteAllTextAsync(tempPath, json, Utf8NoBom, cancellationToken)
                 .ConfigureAwait(false);
 
             // File.Move(overwrite) 在同一卷上是原子替换。

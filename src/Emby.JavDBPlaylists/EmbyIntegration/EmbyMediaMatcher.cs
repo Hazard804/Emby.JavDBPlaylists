@@ -174,7 +174,12 @@ public sealed class EmbyMediaMatcher
     }
 
     /// <summary>
-    /// 搜索词从严格到宽松：原番号 → 空格分隔 → 无分隔 → 去分片后缀。
+    /// 搜索词从严格到宽松：原番号 → 空格分隔 → 无分隔 → 去分片后缀 → 去数字前缀。
+    ///
+    /// 最后一档是为 <c>259LUXU-1234</c> 这种「源站带数字前缀、文件名省略」的情况准备的：
+    /// 直接搜带前缀的串在 Emby 里通常 0 结果，搜 <c>LUXU-1234</c> 才命中。
+    /// 命中与否仍由 <see cref="VideoCodeMatcher.Score"/> 的边界规则裁决，
+    /// 所以不会把 <c>300LUXU-1234</c> 认成 <c>259LUXU-1234</c>。
     /// </summary>
     private static IEnumerable<string> BuildSearchTerms(string code)
     {
@@ -202,6 +207,22 @@ public sealed class EmbyMediaMatcher
         if (!string.Equals(primary, compact, StringComparison.OrdinalIgnoreCase))
         {
             yield return VideoCodeMatcher.ToDisplayCode(primary);
+        }
+
+        if (VideoCodeMatcher.TryParse(normalized, out var parts))
+        {
+            if (parts.AliasKey.Length > 0 &&
+                !string.Equals(parts.AliasKey, compact, StringComparison.OrdinalIgnoreCase))
+            {
+                yield return VideoCodeMatcher.ToDisplayCode(parts.AliasKey);
+            }
+
+            if (parts.AliasPrimaryKey.Length > 0 &&
+                !string.Equals(parts.AliasPrimaryKey, parts.AliasKey, StringComparison.Ordinal) &&
+                !string.Equals(parts.AliasPrimaryKey, compact, StringComparison.OrdinalIgnoreCase))
+            {
+                yield return VideoCodeMatcher.ToDisplayCode(parts.AliasPrimaryKey);
+            }
         }
     }
 }

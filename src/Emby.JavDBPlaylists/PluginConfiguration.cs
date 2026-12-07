@@ -117,9 +117,6 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>合并模式下的播放列表名称。</summary>
     public string MergedPlaylistName { get; set; } = "JavDB 收藏清单";
 
-    /// <summary>增量模式下，是否移除「源清单已不存在」的条目（默认关闭，避免误删手工添加的影片）。</summary>
-    public bool RemoveMissingItems { get; set; } = false;
-
     /// <summary>
     /// 播放列表归属用户（Emby 用户名或用户 ID）。留空 = 第一个管理员。
     /// Emby 的播放列表是全局可见的，但需要一个 owner 才能创建。

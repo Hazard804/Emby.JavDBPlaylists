@@ -9,9 +9,9 @@ namespace Emby.JavDBPlaylists.EmbyIntegration;
 /// <summary>
 /// Emby 媒体库的番号索引。
 ///
-/// 为什么要有它：外部脚本只能靠 SearchTerm 一个个搜，Emby 的分词会把
+/// 为什么要有它：只靠 SearchTerm 一个个搜，Emby 的分词会把
 /// <c>259LUXU-1234</c> 拆成多段，搜 <c>luxu</c> 未必命中，搜完整番号也可能返回 0；
-/// 于是 avdl 只能用「结果条数 &lt;= 5 就全要、&gt;= 20 就放弃」这种启发式。
+/// 于是调用方只能退化成「结果条数 &lt;= 5 就全要、&gt;= 20 就放弃」这种启发式。
 ///
 /// 插件跑在服务器进程里，可以一次把整个视频库拉出来（ItemRepository 里是内存对象引用，
 /// 不是复制），把每项的标题/原名/文件名拆成番号键建索引。之后每个目标番号是 O(1) 字典查找，
@@ -25,17 +25,14 @@ public sealed class EmbyLibraryIndex
     private const int WarnItemCount = 200_000;
 
     private readonly Dictionary<string, List<BaseItem>> _exact;
-    private readonly Dictionary<string, List<BaseItem>> _alias;
 
     private EmbyLibraryIndex(
         Dictionary<string, List<BaseItem>> exact,
-        Dictionary<string, List<BaseItem>> alias,
         int scannedCount,
         int indexedCount,
         TimeSpan buildDuration)
     {
         _exact = exact;
-        _alias = alias;
         ScannedCount = scannedCount;
         IndexedCount = indexedCount;
         BuildDuration = buildDuration;
@@ -47,11 +44,8 @@ public sealed class EmbyLibraryIndex
     /// <summary>其中能识别出至少一个番号的项数。</summary>
     public int IndexedCount { get; }
 
-    /// <summary>索引里的精确键数量。</summary>
+    /// <summary>索引里的键数量（主番号 + 带分片的完整番号）。</summary>
     public int ExactKeyCount => _exact.Count;
-
-    /// <summary>别名键数量。</summary>
-    public int AliasKeyCount => _alias.Count;
 
     public TimeSpan BuildDuration { get; }
 
@@ -79,7 +73,6 @@ public sealed class EmbyLibraryIndex
         }
 
         var exact = new Dictionary<string, List<BaseItem>>(StringComparer.Ordinal);
-        var alias = new Dictionary<string, List<BaseItem>>(StringComparer.Ordinal);
         var indexedCount = 0;
 
         foreach (var item in items)
@@ -104,60 +97,41 @@ public sealed class EmbyLibraryIndex
 
             indexedCount++;
             AddKeys(exact, keys.Exact, item);
-            AddKeys(alias, keys.Aliases, item);
         }
 
         stopwatch.Stop();
         logger.Info(
             $"Emby 库索引完成：扫描 {items.Length} 项，识别出番号 {indexedCount} 项，" +
-            $"精确键 {exact.Count} 个 / 别名键 {alias.Count} 个，耗时 {stopwatch.ElapsedMilliseconds} ms。");
+            $"键 {exact.Count} 个，耗时 {stopwatch.ElapsedMilliseconds} ms。");
 
-        return new EmbyLibraryIndex(exact, alias, items.Length, indexedCount, stopwatch.Elapsed);
+        return new EmbyLibraryIndex(exact, items.Length, indexedCount, stopwatch.Elapsed);
     }
 
     /// <summary>
     /// 在索引里匹配一个番号。
     ///
-    /// 优先级：完整键（含分片）&gt; 主番号 &gt; 别名（去数字前缀，且全库唯一）。
-    /// 别名必须唯一才用：<c>259LUXU-1234</c> 和 <c>300LUXU-1234</c> 的别名都是
-    /// <c>LUXU1234</c>，库中同时存在时无法判断是哪一部，宁可判未命中。
+    /// 优先级：完整键（含分片）&gt; 主番号 &gt; 去数字前缀的写法 &gt; 去数字前缀且去分片。
+    ///
+    /// 最后一档是为 <c>259LUXU-1234</c>（源站）/ <c>LUXU-1234</c>（文件名）这种写法差异准备的：
+    /// 只在库里确实存在「短写法」这一条时才命中，不会去猜 <c>300LUXU-1234</c> 是不是同一部 ——
+    /// 因为 <c>300LUXU1234</c> 这个键和 <c>LUXU1234</c> 是两个不同的键，永远查不到一起。
     /// </summary>
     public IReadOnlyList<MediaMatch> Match(string code, bool includeMultipleVersions)
     {
-        if (string.IsNullOrWhiteSpace(code) ||
-            !VideoCodeMatcher.TryParse(code, out var target) ||
-            !target.IsValid)
-        {
-            return Array.Empty<MediaMatch>();
-        }
-
         List<BaseItem>? items = null;
         var score = 0;
         var field = string.Empty;
 
-        if (_exact.TryGetValue(target.FullKey, out var fullItems) && fullItems.Count > 0)
+        foreach (var candidate in VideoCodeMatcher.BuildLookupKeys(code))
         {
-            items = fullItems;
-            score = 100;
-            field = "index:full";
-        }
-        else if (_exact.TryGetValue(target.PrimaryKey, out var primaryItems) && primaryItems.Count > 0)
-        {
-            items = primaryItems;
-            score = 92;
-            field = "index:primary";
-        }
-        else
-        {
-            var aliasKey = target.AliasKey;
-            if (aliasKey.Length > 0 &&
-                _alias.TryGetValue(aliasKey, out var aliasItems) &&
-                aliasItems.Count > 0 &&
-                aliasItems.Select(i => i.InternalId).Distinct().Count() == 1)
+            if (candidate.Key.Length > 0 &&
+                _exact.TryGetValue(candidate.Key, out var hit) &&
+                hit.Count > 0)
             {
-                items = aliasItems;
-                score = 70;
-                field = "index:alias";
+                items = hit;
+                score = candidate.Score;
+                field = candidate.Field;
+                break;
             }
         }
 

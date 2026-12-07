@@ -30,6 +30,7 @@ public sealed class JavdbRateLimiter
     private readonly Stopwatch _clock = Stopwatch.StartNew();
 
     private DateTimeOffset _lastRequestAt = DateTimeOffset.MinValue;
+    private JavdbRequestKind _lastKind = JavdbRequestKind.Anonymous;
     private DateTimeOffset _cooldownUntil = DateTimeOffset.MinValue;
     private string _cooldownReason = string.Empty;
     private long _authenticatedRequests;
@@ -122,15 +123,29 @@ public sealed class JavdbRateLimiter
             // 排队期间可能已经进入冷却（另一个请求撞了 429）。
             ThrowIfCoolingDown();
 
-            var (min, max) = kind == JavdbRequestKind.Authenticated
+            JavdbRequestKind previousKind;
+            DateTimeOffset lastRequestAt;
+            lock (_sync)
+            {
+                previousKind = _lastKind;
+                lastRequestAt = _lastRequestAt;
+            }
+
+            // 上一次是登录态请求时，这一次无论是什么类别都按登录态间隔等：
+            // 刚登录完 2 秒就发匿名包，在源站看来仍是同一时间线上的突增。
+            var useAuthenticatedInterval =
+                kind == JavdbRequestKind.Authenticated ||
+                (lastRequestAt != DateTimeOffset.MinValue && previousKind == JavdbRequestKind.Authenticated);
+
+            var (min, max) = useAuthenticatedInterval
                 ? (AuthenticatedMinInterval, AuthenticatedMaxInterval)
                 : (AnonymousMinInterval, AnonymousMaxInterval);
 
             var interval = NextInterval(min, max);
             var now = DateTimeOffset.UtcNow;
-            var nextAllowedAt = _lastRequestAt == DateTimeOffset.MinValue
+            var nextAllowedAt = lastRequestAt == DateTimeOffset.MinValue
                 ? now
-                : _lastRequestAt + interval;
+                : lastRequestAt + interval;
 
             if (nextAllowedAt > now)
             {
@@ -141,6 +156,7 @@ public sealed class JavdbRateLimiter
             lock (_sync)
             {
                 _lastRequestAt = DateTimeOffset.UtcNow;
+                _lastKind = kind;
             }
 
             if (kind == JavdbRequestKind.Authenticated)

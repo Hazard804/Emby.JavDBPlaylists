@@ -26,13 +26,12 @@ public readonly struct VideoCodeParts
     public string FullKey => PrimaryKey + Suffix;
 
     /// <summary>
-    /// 去掉前导数字的别名键。
+    /// 去掉前导数字的主番号（不含分片后缀），例如 <c>259LUXU-1234</c> → <c>LUXU1234</c>。
     ///
     /// JavDB 的片商前缀经常带数字（<c>259LUXU-1234</c>、<c>1PONDO-123456</c>），
-    /// 而 Emby 文件名里常被省略成 <c>LUXU-1234</c>。别名只用于「精确键完全没命中」
-    /// 且「库里该别名唯一」的场景，避免把 259LUXU 和 300LUXU 混在一起。
+    /// 而 Emby 文件名里常被省略成 <c>LUXU-1234</c>。前缀本身是字母（<c>T28</c>、<c>FC2PPV</c>）时为空。
     /// </summary>
-    public string AliasKey
+    public string AliasPrimaryKey
     {
         get
         {
@@ -47,11 +46,38 @@ public readonly struct VideoCodeParts
                 return string.Empty;
             }
 
-            return Prefix[index..] + Number + Suffix;
+            return Prefix[index..] + Number;
+        }
+    }
+
+    /// <summary>去掉前导数字的完整番号（含分片后缀），例如 <c>259LUXU-1234C</c> → <c>LUXU1234C</c>。</summary>
+    public string AliasKey
+    {
+        get
+        {
+            var alias = AliasPrimaryKey;
+            return alias.Length > 0 ? alias + Suffix : string.Empty;
         }
     }
 
     public bool IsValid => Prefix.Length > 0 && Number.Length > 0;
+}
+
+/// <summary>库索引的一次查表：键 + 置信分 + 命中说明（日志用）。</summary>
+public readonly struct CodeLookupKey
+{
+    public CodeLookupKey(string key, int score, string field)
+    {
+        Key = key;
+        Score = score;
+        Field = field;
+    }
+
+    public string Key { get; }
+
+    public int Score { get; }
+
+    public string Field { get; }
 }
 
 /// <summary>
@@ -150,6 +176,44 @@ public static class VideoCodeMatcher
         return true;
     }
 
+    /// <summary>
+    /// 生成库索引的查表顺序（按置信度降序）：
+    /// 完整番号 → 主番号 → 去数字前缀的完整番号 → 去数字前缀的主番号。
+    ///
+    /// 抽成纯函数是为了能单测「259LUXU-1234 会去查哪个键」这类规则 ——
+    /// 索引本身依赖 Emby 的 BaseItem，测起来太重。
+    /// </summary>
+    public static IReadOnlyList<CodeLookupKey> BuildLookupKeys(string? code)
+    {
+        if (!TryParse(code, out var parts) || !parts.IsValid)
+        {
+            return Array.Empty<CodeLookupKey>();
+        }
+
+        var keys = new List<CodeLookupKey>(4)
+        {
+            new(parts.FullKey, 100, "index:full")
+        };
+
+        if (!string.Equals(parts.PrimaryKey, parts.FullKey, StringComparison.Ordinal))
+        {
+            keys.Add(new CodeLookupKey(parts.PrimaryKey, 92, "index:primary"));
+        }
+
+        if (parts.AliasKey.Length > 0)
+        {
+            keys.Add(new CodeLookupKey(parts.AliasKey, 86, "index:alias"));
+        }
+
+        if (parts.AliasPrimaryKey.Length > 0 &&
+            !string.Equals(parts.AliasPrimaryKey, parts.AliasKey, StringComparison.Ordinal))
+        {
+            keys.Add(new CodeLookupKey(parts.AliasPrimaryKey, 82, "index:alias-primary"));
+        }
+
+        return keys;
+    }
+
     /// <summary>去掉分片后缀，返回主番号（用于「-C 版本」回退搜索）。</summary>
     public static string ToPrimaryCode(string? code)
     {
@@ -227,6 +291,21 @@ public static class VideoCodeMatcher
             {
                 return 84;
             }
+        }
+
+        // 最后才是「去数字前缀」：JavDB 写 259LUXU-1234，Emby 文件名常写成 LUXU-1234。
+        // 边界判断在这里同样生效 —— 正文是 300LUXU1234 时，LUXU1234 前一位是数字，
+        // 判不匹配，所以不会把两个不同片商的同号作品混在一起。
+        var aliasKey = target.AliasKey;
+        if (aliasKey.Length > 0 && ContainsWithBoundary(haystack, aliasKey))
+        {
+            return 78;
+        }
+
+        var aliasPrimary = target.AliasPrimaryKey;
+        if (aliasPrimary.Length > 0 && ContainsWithBoundary(haystack, aliasPrimary))
+        {
+            return 74;
         }
 
         return 0;

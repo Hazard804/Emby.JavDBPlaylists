@@ -285,6 +285,17 @@ public sealed class PlaylistSyncService
                 await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
             }
 
+            // 全部清单都被跳过（空清单 / 全部番号未命中）通常是「库索引没建起来」或「番号写法不对」，
+            // 不报错但必须留一条显眼的警告，否则用户只会看到「同步成功，0 项」。
+            if (report.ListsSucceeded == 0 &&
+                report.ListsFailed == 0 &&
+                report.ListsSkipped > 0)
+            {
+                _logger.Warn(
+                    "本轮所有清单都被跳过（空清单或全部番号未命中）。如果库里确实有这些片，" +
+                    "请打开「详细匹配日志」看命中情况，或检查「用全库索引匹配」是否被关闭。");
+            }
+
             var cooldown = limiter.SnapshotCooldown();
             state.CooldownUntilUtc = cooldown.UntilUtc;
             state.CooldownReason = cooldown.Reason;
@@ -373,10 +384,24 @@ public sealed class PlaylistSyncService
                 return Fail(list, playlistName, stopwatch, listState, state, "源清单为空（或源站返回空结果），已跳过，不会清空对应播放列表。", isError: false);
             }
 
-            var fingerprint = SyncStateStore.ComputeFingerprint(codes);
+            // 达到页数上限 = 没抓全：此时既不能更新指纹（否则下次会误判「未变化」而跳过），
+            // 也不能重建（否则会把没抓到的后半段从播放列表里删掉）。
+            var completeFetch = content.Completed;
+            if (!completeFetch)
+            {
+                _logger.Warn(
+                    $"清单「{list.Name}」抓取到 {content.PagesFetched} 页仍未结束（上限 {config.MaxPagesPerList} 页），" +
+                    "本轮按增量写入，不做重建；需要完整同步请调大「每清单最多页数」。");
+            }
+
+            var fingerprint = completeFetch
+                ? SyncStateStore.ComputeFingerprint(codes)
+                : string.Empty;
+
             var existing = writer.FindPlaylist(playlistName);
 
             if (config.SkipUnchangedPlaylists &&
+                completeFetch &&
                 existing is not null &&
                 string.Equals(listState.Fingerprint, fingerprint, StringComparison.Ordinal) &&
                 string.Equals(listState.LastStatus, "success", StringComparison.Ordinal))
@@ -426,6 +451,8 @@ public sealed class PlaylistSyncService
 
             if (matchedItems.Count == 0)
             {
+                // 「一个都没命中」不是错误：清单里的片用户可能还没下载。
+                // 记为 skipped，否则连续几个这样的清单会把整轮同步提前终止。
                 return Fail(
                     list,
                     playlistName,
@@ -433,7 +460,7 @@ public sealed class PlaylistSyncService
                     listState,
                     state,
                     $"清单「{list.Name}」的 {codes.Count} 个番号在 Emby 中没有任何匹配，未改动播放列表。",
-                    isError: true);
+                    isError: false);
             }
 
             if (config.DryRun)
@@ -461,11 +488,13 @@ public sealed class PlaylistSyncService
                 };
             }
 
+            var rebuild = config.UpdateMode == PlaylistUpdateMode.Rebuild && completeFetch;
+
             var writeResult = await writer
                 .UpsertAsync(
                     playlistName,
                     matchedItems.Keys.ToList(),
-                    config.UpdateMode == PlaylistUpdateMode.Rebuild,
+                    rebuild,
                     cancellationToken,
                     existing)
                 .ConfigureAwait(false);
@@ -473,13 +502,21 @@ public sealed class PlaylistSyncService
             listState.ListId = list.Id;
             listState.ListName = list.Name;
             listState.EmbyPlaylistId = writeResult.PlaylistId;
-            listState.Fingerprint = fingerprint;
+            if (fingerprint.Length > 0)
+            {
+                listState.Fingerprint = fingerprint;
+            }
+
             listState.CodeCount = codes.Count;
             listState.LastSyncUtc = DateTimeOffset.UtcNow;
             listState.LastStatus = "success";
-            listState.LastError = string.Empty;
+            listState.LastError = completeFetch ? string.Empty : "源清单超出页数上限，只同步了前部分";
             listState.ConsecutiveFailures = 0;
             state.Playlists[list.Id] = listState;
+
+            var truncatedNote = completeFetch
+                ? string.Empty
+                : $"（源清单超过 {config.MaxPagesPerList} 页上限，只同步了前 {codes.Count} 部）";
 
             return new PlaylistSyncResult
             {
@@ -491,7 +528,8 @@ public sealed class PlaylistSyncService
                 MatchedCodeCount = matchedCodeCount,
                 ItemCount = writeResult.AddedCount,
                 Message = $"已写入 {writeResult.AddedCount} 项" +
-                          (missingCodes.Count > 0 ? $"，{missingCodes.Count} 个番号未在 Emby 中找到" : string.Empty),
+                          (missingCodes.Count > 0 ? $"，{missingCodes.Count} 个番号未在 Emby 中找到" : string.Empty) +
+                          truncatedNote,
                 Duration = stopwatch.Elapsed
             };
         }
@@ -531,6 +569,7 @@ public sealed class PlaylistSyncService
         var report = new SyncReport { ListsTotal = lists.Count };
         var allCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var anyListFailed = false;
+        var anyListTruncated = false;
         var index = 0;
 
         foreach (var list in lists)
@@ -571,6 +610,14 @@ public sealed class PlaylistSyncService
                     listState.LastError = "空清单";
                     state.Playlists[list.Id] = listState;
                     continue;
+                }
+
+                if (!content.Completed)
+                {
+                    anyListTruncated = true;
+                    _logger.Warn(
+                        $"合并模式：清单「{list.Name}」抓取到 {content.PagesFetched} 页仍未结束（上限 {config.MaxPagesPerList} 页），" +
+                        "本轮结果不完整。");
                 }
 
                 foreach (var code in codes)
@@ -616,13 +663,14 @@ public sealed class PlaylistSyncService
 
         if (allCodes.Count == 0)
         {
-            report.Aborted = report.ListsFailed > 0 || report.Aborted;
+            // 全空不等于失败：清单本来就空、或筛选后没内容，都属于「无事可做」。
+            report.Aborted = report.ListsFailed > 0;
             report.AbortReason = report.AbortReason.Length > 0
                 ? report.AbortReason
                 : "所有清单都没有可用番号，未改动 Emby 播放列表。";
 
             runState.FinishedUtc = DateTimeOffset.UtcNow;
-            runState.Status = "failed";
+            runState.Status = report.ListsFailed > 0 ? "failed" : "skipped";
             runState.Message = report.AbortReason;
             runState.ListsSucceeded = report.ListsSucceeded;
             runState.ListsFailed = report.ListsFailed;
@@ -690,11 +738,15 @@ public sealed class PlaylistSyncService
         }
         else
         {
-            // 有清单失败时不重建：否则会把「这次没抓到的部分」从播放列表里删掉。
-            var rebuild = config.UpdateMode == PlaylistUpdateMode.Rebuild && !anyListFailed;
+            // 有清单失败或没抓全时不重建：否则会把「这次没拿到的部分」从播放列表里删掉。
+            var rebuild = config.UpdateMode == PlaylistUpdateMode.Rebuild && !anyListFailed && !anyListTruncated;
             if (config.UpdateMode == PlaylistUpdateMode.Rebuild && anyListFailed)
             {
                 _logger.Warn("合并模式：本轮有清单抓取失败，降级为增量写入，避免删除未抓到的条目。");
+            }
+            else if (config.UpdateMode == PlaylistUpdateMode.Rebuild && anyListTruncated)
+            {
+                _logger.Warn("合并模式：本轮有清单超出页数上限（结果不完整），降级为增量写入。");
             }
 
             var writeResult = await writer
@@ -703,9 +755,11 @@ public sealed class PlaylistSyncService
 
             report.ItemsAdded = writeResult.AddedCount;
 
-            foreach (var listState in state.Playlists.Values)
+            // 只标记本轮真正参与合并的清单，避免把未参与（被过滤/超上限）的清单也指向这个播放列表。
+            foreach (var list in lists)
             {
-                if (listState.LastStatus is "success" or "skipped")
+                if (state.Playlists.TryGetValue(list.Id, out var listState) &&
+                    listState.LastStatus is "success" or "skipped")
                 {
                     listState.EmbyPlaylistId = writeResult.PlaylistId;
                 }
@@ -725,7 +779,7 @@ public sealed class PlaylistSyncService
         }
 
         runState.FinishedUtc = DateTimeOffset.UtcNow;
-        runState.Status = report.ListsFailed > 0 ? "partial" : "success";
+        runState.Status = report.ListsFailed > 0 || anyListTruncated ? "partial" : "success";
         runState.ListsSucceeded = report.ListsSucceeded;
         runState.ListsFailed = report.ListsFailed;
         runState.ListsSkipped = report.ListsSkipped;

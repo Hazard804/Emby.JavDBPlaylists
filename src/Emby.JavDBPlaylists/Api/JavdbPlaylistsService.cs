@@ -106,10 +106,33 @@ public sealed class JavdbPlaylistsService : IService
             return Error(string.Join("；", errors));
         }
 
+        var store = new SyncStateStore(plugin.StateDirectory, PluginLog.Logger);
+        var state = store.Load();
+
+        // 冷却期里「点一下测试」是最容易把封禁续期的操作：这里直接拒发，一个包都不出去。
+        if (state.CooldownUntilUtc is { } cooldownUntil && cooldownUntil > DateTimeOffset.UtcNow)
+        {
+            return Error(
+                $"JavDB 仍在冷却期（{state.CooldownReason}），预计 {cooldownUntil.ToLocalTime():yyyy-MM-dd HH:mm} 恢复，" +
+                "本次不发送任何请求。");
+        }
+
         // 登录 + 资料两个请求，最坏情况要等两个 20 秒间隔，给 90 秒上限。
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
 
-        return await TestLoginAsync(config, timeout.Token).ConfigureAwait(false);
+        var result = await TestLoginAsync(config, timeout.Token).ConfigureAwait(false);
+
+        // 测试过程撞了 429 / 封禁时也要把冷却落盘，否则下一次点测试又会立刻发请求。
+        if (result.TryGetValue("cooldownUntilUtc", out var until) && until is string untilText)
+        {
+            state.CooldownUntilUtc = DateTimeOffset.TryParse(untilText, out var parsed) ? parsed : null;
+            state.CooldownReason = result.TryGetValue("cooldownReason", out var reason)
+                ? reason as string ?? string.Empty
+                : string.Empty;
+            await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        return result;
     }
 
     private static async Task<Dictionary<string, object?>> TestLoginAsync(
@@ -155,6 +178,14 @@ public sealed class JavdbPlaylistsService : IService
                 ["elapsedSeconds"] = Math.Round((DateTimeOffset.UtcNow - startedAt).TotalSeconds, 1)
             };
         }
+        catch (JavdbBannedException ex)
+        {
+            return FailureWithCooldown(ex.Message, limiter, startedAt);
+        }
+        catch (JavdbRateLimitException ex)
+        {
+            return FailureWithCooldown(ex.Message, limiter, startedAt);
+        }
         catch (JavdbException ex)
         {
             return new Dictionary<string, object?>
@@ -173,6 +204,24 @@ public sealed class JavdbPlaylistsService : IService
                 ["message"] = "测试失败：" + ex.Message
             };
         }
+    }
+
+    /// <summary>把「撞了冷却」的结果带回调用方，交给它落盘。</summary>
+    private static Dictionary<string, object?> FailureWithCooldown(
+        string message,
+        JavdbRateLimiter limiter,
+        DateTimeOffset startedAt)
+    {
+        var snapshot = limiter.SnapshotCooldown();
+
+        return new Dictionary<string, object?>
+        {
+            ["ok"] = false,
+            ["message"] = message,
+            ["elapsedSeconds"] = Math.Round((DateTimeOffset.UtcNow - startedAt).TotalSeconds, 1),
+            ["cooldownUntilUtc"] = snapshot.UntilUtc?.ToString("O"),
+            ["cooldownReason"] = snapshot.Reason
+        };
     }
 
     private static Dictionary<string, object?> Error(string message) =>

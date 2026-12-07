@@ -6,10 +6,7 @@ public sealed class LibraryCodeKeys
     /// <summary>精确键（主番号 + 带分片的完整番号）。</summary>
     public HashSet<string> Exact { get; } = new(StringComparer.Ordinal);
 
-    /// <summary>别名键（去掉片商前缀里的数字，例如 259LUXU1234 → LUXU1234）。</summary>
-    public HashSet<string> Aliases { get; } = new(StringComparer.Ordinal);
-
-    public bool IsEmpty => Exact.Count == 0 && Aliases.Count == 0;
+    public bool IsEmpty => Exact.Count == 0;
 }
 
 /// <summary>
@@ -49,14 +46,6 @@ public static class LibraryCodeKeyBuilder
             if (!string.Equals(parts.FullKey, parts.PrimaryKey, StringComparison.Ordinal))
             {
                 keys.Exact.Add(parts.FullKey);
-            }
-
-            var alias = parts.AliasKey;
-            if (alias.Length > 0 &&
-                !string.Equals(alias, parts.PrimaryKey, StringComparison.Ordinal) &&
-                !string.Equals(alias, parts.FullKey, StringComparison.Ordinal))
-            {
-                keys.Aliases.Add(alias);
             }
         }
     }
