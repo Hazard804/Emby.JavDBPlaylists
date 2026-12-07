@@ -60,10 +60,14 @@
                     <h2 class="sectionTitle" id="profileSectionTitle">我的片单配置</h2>
                 </div>
 
+                <div class="selectContainer jp-admin-only" style="max-width:320px; margin-bottom:0.8em;">
+                    <label class="selectLabel" for="selProfileUser">配置哪个用户</label>
+                    <select id="selProfileUser" is="emby-select"></select>
+                </div>
+
                 <div class="jp-actions jp-admin-only" style="margin-bottom:0.9em;">
-                    <select id="selProfileUser" is="emby-select" style="max-width:280px;"></select>
                     <button is="emby-button" type="button" class="raised" id="btnProfileReload">
-                        <span>刷新</span>
+                        <span>刷新用户列表</span>
                     </button>
                     <span id="profileUserHint" class="jp-note" style="margin:0;"></span>
                 </div>
@@ -574,17 +578,13 @@
                 </div>
 
                 <div class="jp-grid">
-                    <div class="inputContainer">
-                        <label class="inputLabel inputLabelUnfocused" for="selUpdateCheckMode">检查更新方式</label>
-                        <select id="selUpdateCheckMode" is="emby-select" class="emby-select">
-                            <option value="auto">auto — 先 API，限流/失败自动切直链</option>
-                            <option value="direct">direct — 只用 Release 直链（不消耗 API 配额）</option>
-                            <option value="api">api — 只用 GitHub API</option>
+                    <div class="selectContainer">
+                        <label class="selectLabel" for="selUpdateCheckMode">检查更新方式</label>
+                        <select id="selUpdateCheckMode" is="emby-select">
+                            <option value="auto">auto — 自动（推荐）</option>
+                            <option value="direct">direct — 仅直链</option>
+                            <option value="api">api — 仅 GitHub API</option>
                         </select>
-                        <div class="fieldDescription">
-                            GitHub API 未认证只有 <b>60 次/小时/IP</b>，被限流时用 <code>direct</code> 或保持
-                            <code>auto</code> 即可绕开。直链走的是普通下载跳转，与 API 配额无关。
-                        </div>
                     </div>
 
                     <div class="inputContainer">
@@ -592,6 +592,13 @@
                         <input id="txtUpdateAssetName" type="text" is="emby-input" />
                         <div class="fieldDescription">默认 <code>Emby.JavDBPlaylists.dll</code>，直链探测要用它拼地址。</div>
                     </div>
+                </div>
+
+                <div class="fieldDescription">
+                    <b>auto</b>：先用 GitHub API，撞限流或失败自动切直链；<b>direct</b>：只用
+                    <code>releases/latest/download/{资产名}</code> 直链，不消耗 API 配额；<b>api</b>：只用
+                    <code>api.github.com</code>。GitHub API 未认证只有 <b>60 次/小时/IP</b>，被限流时用
+                    <code>direct</code> 即可绕开。
                 </div>
 
                 <div class="inputContainer">
