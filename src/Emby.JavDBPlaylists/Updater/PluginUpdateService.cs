@@ -25,6 +25,9 @@ public sealed class UpdateOutcome
 
     public bool RestartRequested { get; init; }
 
+    /// <summary>失败时的详细诊断（目前是插件 dll 定位过程），便于配置页直接展示。</summary>
+    public string? Diagnostics { get; init; }
+
     public bool Ok => Status is "up-to-date" or "downloaded" or "applied";
 }
 
@@ -105,8 +108,22 @@ public static class PluginUpdateService
         ISessionManager? sessions,
         bool force,
         bool allowRestart,
-        CancellationToken cancellationToken) =>
-        RunCoreAsync(
+        CancellationToken cancellationToken)
+    {
+        // 不能直接用 typeof(Plugin).Assembly.Location：Emby 用 byte[] 加载插件，那里是空字符串。
+        // 拿不到路径就换不了文件，所以先按 PluginsPath 探测，并把诊断一并带进结果。
+        var location = ResolveCurrentDllLocation(logger);
+
+        if (location.Found)
+        {
+            logger.Info($"自动更新：插件 dll 位于 {location.Path}");
+        }
+        else
+        {
+            logger.Warn($"自动更新：定位插件 dll 失败，本次无法换文件。诊断如下：\n{location.Diagnostics}");
+        }
+
+        return RunCoreAsync(
             config,
             logger,
             host,
@@ -115,8 +132,61 @@ public static class PluginUpdateService
             allowRestart,
             currentVersion: CurrentVersion,
             stateDirectory: Plugin.Instance?.StateDirectory,
-            pluginDllPath: typeof(Plugin).Assembly.Location,
-            cancellationToken);
+            pluginDllPath: location.Path ?? string.Empty,
+            cancellationToken,
+            dllPathDiagnostics: location.Diagnostics);
+    }
+
+    /// <summary>定位成功后的缓存：同一个进程里插件 dll 路径不会变，状态接口反复调用时不必反复扫目录。</summary>
+    private static DllLocation? _cachedDllLocation;
+
+    /// <summary>
+    /// 定位当前正在运行的插件 dll（配置页「运行状态」也用它展示路径与诊断）。
+    ///
+    /// Emby 以 <c>Assembly.Load(byte[])</c> 加载插件，<see cref="System.Reflection.Assembly.Location"/>
+    /// 为空字符串；因此必须从 <c>IApplicationPaths.PluginsPath</c> 反推。
+    /// 只缓存成功结果 —— 失败可能是插件目录暂时不可读，下次还要重新探测。
+    /// </summary>
+    public static DllLocation ResolveCurrentDllLocation(ILogger logger)
+    {
+        if (_cachedDllLocation is { Found: true } cached)
+        {
+            return cached;
+        }
+
+        var assembly = typeof(Plugin).Assembly;
+
+        string? location = null;
+        Version? version = null;
+        string? name = null;
+
+        try
+        {
+            location = assembly.Location;
+            name = assembly.GetName().Name;
+            version = assembly.GetName().Version;
+        }
+        catch (Exception ex)
+        {
+            logger.Debug($"读取插件程序集信息失败（忽略）：{ex.Message}");
+        }
+
+        var plugin = Plugin.Instance;
+
+        var result = PluginDllLocator.Resolve(
+            plugin?.PluginsPath,
+            location,
+            name,
+            version,
+            plugin?.ProgramDataPath);
+
+        if (result.Found)
+        {
+            _cachedDllLocation = result;
+        }
+
+        return result;
+    }
 
     /// <summary>
     /// 可注入状态目录与插件 dll 路径的版本。
@@ -134,7 +204,8 @@ public static class PluginUpdateService
         Version currentVersion,
         string? stateDirectory,
         string pluginDllPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? dllPathDiagnostics = null)
     {
         var currentText = UpdateVersion.Describe(currentVersion);
 
@@ -284,12 +355,7 @@ public static class PluginUpdateService
             // 此时插件目录里的 dll 已经是新版，再换只会把「新版」备份成 .old，
             // 而且 .old 还被占用、改名必然失败，白白刷一条失败日志。
             // 这种状态下唯一还要做的事就是「看看现在能不能重启」。
-            var alreadyInPlace = state.PendingRestart &&
-                                 string.Equals(state.StagedVersion, latestText, StringComparison.OrdinalIgnoreCase) &&
-                                 string.Equals(
-                                     UpdateVersion.ComputeSha256(pluginDllPath),
-                                     UpdateVersion.ComputeSha256(stagedFile),
-                                     StringComparison.OrdinalIgnoreCase);
+            var alreadyInPlace = IsStagedFileAlreadyInPlace(state, latestText, pluginDllPath, stagedFile);
 
             if (alreadyInPlace)
             {
@@ -300,6 +366,13 @@ public static class PluginUpdateService
                 var swapped = TrySwapIntoPlace(stagedFile, pluginDllPath, logger, out var swapMessage);
                 if (!swapped)
                 {
+                    // 定位失败时只有一句「拿不到路径」等于没说：把整个探测过程写进状态与日志。
+                    if (!string.IsNullOrWhiteSpace(dllPathDiagnostics))
+                    {
+                        swapMessage = $"{swapMessage} 定位过程：{PluginDllLocator.Summarize(new DllLocation { Diagnostics = dllPathDiagnostics })}";
+                        logger.Warn($"插件 dll 定位诊断：\n{dllPathDiagnostics}");
+                    }
+
                     state.LastStatus = "downloaded";
                     state.LastMessage = swapMessage;
                     await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
@@ -311,7 +384,8 @@ public static class PluginUpdateService
                         Status = "downloaded",
                         Message = $"已下载 {latestText}，但替换文件失败：{swapMessage}",
                         CurrentVersion = currentText,
-                        LatestVersion = latestText
+                        LatestVersion = latestText,
+                        Diagnostics = dllPathDiagnostics
                     };
                 }
             }
@@ -502,6 +576,38 @@ public static class PluginUpdateService
     // ── 换文件 ────────────────────────────────────────────────────────────
 
     /// <summary>
+    /// 上一轮是否已经把同一个版本换到插件目录（此时唯一要做的是重启）。
+    /// 路径为空或文件缺失必须安全返回 false —— 否则 <c>ComputeSha256("")</c> 会抛异常让整轮更新失败。
+    /// </summary>
+    private static bool IsStagedFileAlreadyInPlace(
+        UpdateState state,
+        string latestText,
+        string pluginDllPath,
+        string stagedFile)
+    {
+        if (!state.PendingRestart ||
+            !string.Equals(state.StagedVersion, latestText, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(pluginDllPath) ||
+            !File.Exists(pluginDllPath) ||
+            !File.Exists(stagedFile))
+        {
+            return false;
+        }
+
+        try
+        {
+            return string.Equals(
+                UpdateVersion.ComputeSha256(pluginDllPath),
+                UpdateVersion.ComputeSha256(stagedFile),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 把下载好的 dll 换到正在使用的插件路径上。
     ///
     /// 顺序很重要：先把新文件完整落成 <c>.new</c> 并核对大小，再改名旧文件 ——
@@ -511,9 +617,15 @@ public static class PluginUpdateService
     {
         message = string.Empty;
 
-        if (string.IsNullOrWhiteSpace(currentPath) || !File.Exists(currentPath))
+        if (string.IsNullOrWhiteSpace(currentPath))
         {
-            message = "拿不到当前插件 dll 的路径。";
+            message = "没定位到插件 dll 路径，无法替换（Emby 以 byte[] 加载插件，Assembly.Location 为空）。";
+            return false;
+        }
+
+        if (!File.Exists(currentPath))
+        {
+            message = $"定位到的插件 dll 已不存在：{currentPath}";
             return false;
         }
 
@@ -522,6 +634,8 @@ public static class PluginUpdateService
             message = "已下载的文件不见了（可能被清理）。";
             return false;
         }
+
+        logger.Info($"准备替换插件 dll：{currentPath}");
 
         var pendingPath = currentPath + ".new";
         var backupPath = currentPath + ".old";

@@ -35,11 +35,27 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// </summary>
     public string StateDirectory { get; }
 
+    /// <summary>
+    /// Emby 的插件根目录（<c>...\programdata\plugins</c>）。
+    ///
+    /// 自动更新必须靠它定位自己的 dll：Emby 用 <c>Assembly.Load(byte[])</c> 加载插件，
+    /// <see cref="System.Reflection.Assembly.Location"/> 为空字符串，拿不到任何路径。
+    /// </summary>
+    public string PluginsPath { get; }
+
+    /// <summary>
+    /// Emby 的 programdata 目录。拿不到 <see cref="PluginsPath"/> 时，
+    /// 自动更新会按 <c>{ProgramDataPath}/plugins</c> 再试一次（Emby 的固定布局）。
+    /// </summary>
+    public string ProgramDataPath { get; }
+
     public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer)
         : base(applicationPaths, xmlSerializer)
     {
         Instance = this;
         StateDirectory = Path.Combine(applicationPaths.PluginConfigurationsPath, "JavdbPlaylists");
+        PluginsPath = applicationPaths.PluginsPath ?? string.Empty;
+        ProgramDataPath = applicationPaths.ProgramDataPath ?? string.Empty;
 
         try
         {

@@ -645,7 +645,34 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
   防止「代理返回了一个 HTML 错误页却被当成 dll 换上去」。
 - 不执行任何下载内容，只把它当文件替换。
 
-### 9.4 重启策略（为什么不是「下完就重启」）
+### 9.5 插件 dll 定位（v1.8.1 修）
+
+**坑**：Emby 的插件加载器把 dll 读成 `byte[]` 再 `Assembly.Load`，
+所以 `Assembly.Location` 是**空字符串**。v1.7.0~v1.8.0 直接用了它，
+结果换文件阶段永远报「拿不到当前插件 dll 的路径」（`status=downloaded`）。
+
+**现在的定位顺序**（`Updater/PluginDllLocator.cs`，纯文件系统、可单测）：
+
+```
+① IApplicationPaths.PluginsPath              ← 主路径
+② IApplicationPaths.ProgramDataPath + "/plugins"   ← 主路径为空时的兜底
+③ Assembly.Location                          ← 仅当上面都找不到（开发机直接引用 dll）
+```
+
+每一层都是「在根目录 + 最多 3 层子目录里找 `<程序集名>.dll`」，并对每个候选：
+
+1. `AssemblyName.GetAssemblyName` 读出程序集名，必须等于自身（`Emby.JavDBPlaylists`），否则跳过；
+2. 元数据读不出来（文件被占用 / 权限）时，退化为「文件名 + 文件头 64KB 内出现程序集名」判断，
+   避免因为读不了元数据就永远定位不到自己；
+3. 多个候选按「目录名像本插件 → 层级最浅 → 写入时间最新」排序，选中一个。
+
+选完的路径缓存在进程内（只缓存成功结果），状态接口反复调用不会反复扫目录。
+
+失败时 `DllLocation.Diagnostics` 会逐行记录：`Assembly.Location` 的实际值、`PluginsPath`、
+每个候选的版本/大小/写入时间、每个被跳过的文件及原因、根目录下的子目录清单。
+日志打完整多行，配置页显示 400 字摘要（`PluginDllLocator.Summarize`）。
+
+### 9.6 重启策略（为什么不是「下完就重启」）
 
 `IApplicationHost.Restart()` 会杀掉所有会话。所以只在三个条件同时满足时才调用：
 
@@ -656,7 +683,7 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 否则只换文件 + `NotifyPendingRestart()`（Emby UI 会出现「需要重启」提示），
 等用户自己重启时生效。配置页的「立即检查」永远不重启（用户正在页面上）。
 
-### 9.5 DI 注意
+### 9.7 DI 注意
 
 `AutoUpdateTask` 注入 `IServerApplicationHost` 再 `as IApplicationHost` 取重启能力 ——
 直接注入 `IApplicationHost` 一旦解析失败，任务会从「计划任务」里消失，代价太大。

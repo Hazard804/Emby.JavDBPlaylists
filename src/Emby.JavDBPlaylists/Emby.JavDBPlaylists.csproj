@@ -7,9 +7,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Emby.JavDBPlaylists</AssemblyName>
     <RootNamespace>Emby.JavDBPlaylists</RootNamespace>
-    <Version>1.8.0.0</Version>
-    <AssemblyVersion>1.8.0.0</AssemblyVersion>
-    <FileVersion>1.8.0.0</FileVersion>
+    <Version>1.8.1.0</Version>
+    <AssemblyVersion>1.8.1.0</AssemblyVersion>
+    <FileVersion>1.8.1.0</FileVersion>
     <Product>JavDB Playlists</Product>
     <Description>Sync JavDB collected/custom lists into Emby playlists.</Description>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>

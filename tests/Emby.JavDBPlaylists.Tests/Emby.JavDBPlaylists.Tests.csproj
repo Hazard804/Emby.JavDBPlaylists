@@ -30,6 +30,7 @@
     <Compile Include="..\..\src\Emby.JavDBPlaylists\PluginConfiguration.cs" Link="PluginConfiguration.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Updater\UpdateVersion.cs" Link="UpdateVersion.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Updater\GitHubRelease.cs" Link="GitHubRelease.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Updater\PluginDllLocator.cs" Link="PluginDllLocator.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Logging\SilentLogger.cs" Link="SilentLogger.cs" />
   </ItemGroup>
 

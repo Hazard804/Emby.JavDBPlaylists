@@ -393,6 +393,7 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
 
         var config = plugin.Configuration ?? new PluginConfiguration();
         var state = PluginUpdateService.LoadState(PluginLog.Logger);
+        var dllLocation = PluginUpdateService.ResolveCurrentDllLocation(PluginLog.Logger);
 
         return new Dictionary<string, object?>
         {
@@ -408,7 +409,10 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             ["lastMessage"] = state.LastMessage,
             ["stagedVersion"] = state.StagedVersion,
             ["pendingRestart"] = state.PendingRestart,
-            ["appliedUtc"] = state.AppliedUtc?.ToString("O")
+            ["appliedUtc"] = state.AppliedUtc?.ToString("O"),
+            ["pluginsPath"] = plugin.PluginsPath,
+            ["pluginDllPath"] = dllLocation.Path,
+            ["pluginDllDiagnostics"] = dllLocation.Diagnostics
         };
     }
 
@@ -447,7 +451,8 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             ["message"] = outcome.Message,
             ["currentVersion"] = outcome.CurrentVersion,
             ["latestVersion"] = outcome.LatestVersion,
-            ["pendingRestart"] = outcome.PendingRestart
+            ["pendingRestart"] = outcome.PendingRestart,
+            ["diagnostics"] = outcome.Diagnostics
         };
     }
 }

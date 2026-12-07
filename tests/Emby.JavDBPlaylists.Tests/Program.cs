@@ -517,6 +517,119 @@ finally
     }
 }
 
+Console.WriteLine("== 插件 dll 定位 ==");
+var locatorRoot = Path.Combine(Path.GetTempPath(), "javdb-locator-" + Guid.NewGuid().ToString("N"));
+try
+{
+    Directory.CreateDirectory(locatorRoot);
+
+    // 测试程序集自己的 dll，用它的程序集名当作「目标程序集」来验证布局探测。
+    var selfAssembly = typeof(PluginDllLocator).Assembly;
+    var selfName = selfAssembly.GetName().Name!;
+    var selfVersion = selfAssembly.GetName().Version;
+    var selfDll = selfAssembly.Location;
+
+    // ① 标准布局：plugins/<程序集名>/<程序集名>.dll
+    var standardPlugins = Path.Combine(locatorRoot, "standard");
+    var standardDir = Path.Combine(standardPlugins, selfName);
+    Directory.CreateDirectory(standardDir);
+    var standardDll = Path.Combine(standardDir, selfName + ".dll");
+    File.Copy(selfDll, standardDll, overwrite: true);
+
+    var standard = PluginDllLocator.Resolve(standardPlugins, null, selfName, selfVersion);
+    Check("标准目录命中", standard.Found && standard.Path == standardDll, standard.Diagnostics);
+    Check("命中时诊断带路径", standard.Diagnostics.Contains(standardDll, StringComparison.Ordinal), standard.Diagnostics);
+
+    // ② 目录名带空格 + 多套一层（压缩包结构不规范的真实情况）
+    var deepPlugins = Path.Combine(locatorRoot, "deep");
+    var deepDir = Path.Combine(deepPlugins, "JavDB Playlists", "bin");
+    Directory.CreateDirectory(deepDir);
+    var deepDll = Path.Combine(deepDir, selfName + ".dll");
+    File.Copy(selfDll, deepDll, overwrite: true);
+
+    var deep = PluginDllLocator.Resolve(deepPlugins, null, selfName, selfVersion);
+    Check("带空格的两层目录命中", deep.Found && deep.Path == deepDll, deep.Diagnostics);
+
+    // ③ 直接放在插件根目录
+    var flatPlugins = Path.Combine(locatorRoot, "flat");
+    Directory.CreateDirectory(flatPlugins);
+    var flatDll = Path.Combine(flatPlugins, selfName + ".dll");
+    File.Copy(selfDll, flatDll, overwrite: true);
+
+    var flat = PluginDllLocator.Resolve(flatPlugins, null, selfName, selfVersion);
+    Check("根目录直放命中", flat.Found && flat.Path == flatDll, flat.Diagnostics);
+
+    // ④ 文件名相同但程序集名不同：必须跳过（否则会替换掉别人的 dll）
+    var wrongPlugins = Path.Combine(locatorRoot, "wrong");
+    var wrongDir = Path.Combine(wrongPlugins, "JavDBPlaylists");
+    Directory.CreateDirectory(wrongDir);
+    File.Copy(typeof(object).Assembly.Location, Path.Combine(wrongDir, selfName + ".dll"), overwrite: true);
+
+    var wrong = PluginDllLocator.Resolve(wrongPlugins, null, selfName, selfVersion);
+    Check("程序集名不符时跳过", !wrong.Found, wrong.Diagnostics);
+    Check("诊断说明程序集名不符", wrong.Diagnostics.Contains("程序集名", StringComparison.Ordinal), wrong.Diagnostics);
+
+    // ⑤ 空插件目录：定位失败，诊断里要有「没找到」+ 子目录清单
+    var emptyPlugins = Path.Combine(locatorRoot, "empty");
+    Directory.CreateDirectory(Path.Combine(emptyPlugins, "SomeOtherPlugin"));
+
+    var empty = PluginDllLocator.Resolve(emptyPlugins, null, selfName, selfVersion);
+    Check("空插件目录定位失败", !empty.Found, empty.Diagnostics);
+    Check("诊断列出子目录", empty.Diagnostics.Contains("SomeOtherPlugin", StringComparison.Ordinal), empty.Diagnostics);
+    Check("诊断说明 Location 为空的原因", empty.Diagnostics.Contains("byte[]", StringComparison.Ordinal), empty.Diagnostics);
+
+    // ⑥ 拿不到 PluginsPath 时退回 Assembly.Location（开发机直接引用 dll 的场景）
+    var viaLocation = PluginDllLocator.Resolve(null, selfDll, selfName, selfVersion);
+    Check("退回 Assembly.Location", viaLocation.Found && viaLocation.Path == selfDll, viaLocation.Diagnostics);
+
+    // ⑦ 多候选：目录名像本插件的优先，哪怕层级更深
+    var multiPlugins = Path.Combine(locatorRoot, "multi");
+    Directory.CreateDirectory(multiPlugins);
+    File.Copy(selfDll, Path.Combine(multiPlugins, selfName + ".dll"), overwrite: true);
+    var preferredDir = Path.Combine(multiPlugins, "JavDBPlaylists");
+    Directory.CreateDirectory(preferredDir);
+    var preferredDll = Path.Combine(preferredDir, selfName + ".dll");
+    File.Copy(selfDll, preferredDll, overwrite: true);
+
+    var multi = PluginDllLocator.Resolve(multiPlugins, null, selfName, selfVersion);
+    Check("多候选优先目录名匹配", multi.Found && multi.Path == preferredDll, multi.Diagnostics);
+    Check("多候选诊断列出数量", multi.Diagnostics.Contains("候选", StringComparison.Ordinal), multi.Diagnostics);
+
+    // ⑧ 摘要压成一行，便于塞进接口 message
+    var summary = PluginDllLocator.Summarize(empty);
+    Check("诊断摘要单行", summary.Length > 0 && !summary.Contains('\n') && !summary.Contains('\r'), summary);
+    Check("诊断摘要不超过 400 字", summary.Length <= 400, summary.Length.ToString());
+
+    // ⑨ 显式路径
+    Check("显式路径可用", DllLocation.FromPath(selfDll).Found);
+    Check("空路径标记未找到", !DllLocation.FromPath("").Found);
+    Check("空程序集名用默认值", !PluginDllLocator.Resolve(emptyPlugins, null, null, null).Found);
+
+    // ⑩ PluginsPath 拿不到时，用 ProgramDataPath/plugins 再试一次
+    var programData = Path.Combine(locatorRoot, "programdata");
+    var derivedDir = Path.Combine(programData, "plugins", "JavDBPlaylists");
+    Directory.CreateDirectory(derivedDir);
+    var derivedDll = Path.Combine(derivedDir, selfName + ".dll");
+    File.Copy(selfDll, derivedDll, overwrite: true);
+
+    var derived = PluginDllLocator.Resolve(null, null, selfName, selfVersion, programData);
+    Check("用 ProgramDataPath 推导插件目录", derived.Found && derived.Path == derivedDll, derived.Diagnostics);
+
+    var both = PluginDllLocator.Resolve(standardPlugins, null, selfName, selfVersion, programData);
+    Check("PluginsPath 优先于推导目录", both.Found && both.Path == standardDll, both.Diagnostics);
+}
+finally
+{
+    try
+    {
+        Directory.Delete(locatorRoot, recursive: true);
+    }
+    catch
+    {
+        // ignore
+    }
+}
+
 Console.WriteLine("== 签名 ==");
 var signature = JavdbSignature.Create();
 Check("签名格式", Regex.IsMatch(signature, @"^\d{10}\.lpw6vgqzsp\.[0-9a-f]{32}$"), signature);

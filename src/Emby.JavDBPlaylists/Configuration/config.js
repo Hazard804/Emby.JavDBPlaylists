@@ -572,13 +572,39 @@ define([], function () {
             parts.push('⚠ 已下载 ' + (status.stagedVersion || '新版本') + '，重启 Emby 后生效');
         }
 
+        // 插件 dll 路径：换文件依赖它。定位不到就直接把诊断摊在页面上（否则只看到一句「替换失败」）。
+        if (status.pluginDllPath) {
+            parts.push('插件文件 ' + status.pluginDllPath);
+        } else {
+            parts.push('⚠ 未定位到插件文件（自动更新无法换文件）');
+        }
+
         if (hint) {
             hint.textContent = parts.join(' · ');
         }
 
-        if (box && status.lastMessage) {
+        if (!box) {
+            return;
+        }
+
+        var lines = [];
+
+        if (status.lastStatus || status.lastMessage) {
+            lines.push((status.lastStatus || '') + (status.lastMessage ? '：' + status.lastMessage : ''));
+        }
+
+        if (!status.pluginDllPath && status.pluginDllDiagnostics) {
+            lines.push('');
+            lines.push('插件 dll 定位诊断：');
+            lines.push(status.pluginDllDiagnostics);
+            box.className = 'jp-warn';
+        } else {
             box.className = status.lastStatus === 'failed' ? 'jp-warn' : 'jp-note';
-            box.textContent = (status.lastStatus || '') + '：' + status.lastMessage;
+        }
+
+        if (lines.length > 0) {
+            box.textContent = lines.join('\n');
+            box.style.whiteSpace = 'pre-wrap';
         }
     };
 
