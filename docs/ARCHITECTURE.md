@@ -249,10 +249,10 @@ DisplayName = "JavDB 片单"
 web 客户端的解析链（`viewContainer.js`，Jellyfin 同源实现，Emby 一致）：
 
 ```js
-controllerUrl = view.getAttribute('data-controller')   // "__plugin/JavdbPlaylistsjs182"
-controllerUrl = controllerUrl.substring('__plugin/'.length)   // "JavdbPlaylistsjs182"
-controllerUrl = Dashboard.getPluginUrl(controllerUrl)         // "configurationpage?name=JavdbPlaylistsjs182"
-apiUrl = api.getUri(`/web/${controllerUrl}`)                  // "/web/configurationpage?name=JavdbPlaylistsjs182"
+controllerUrl = view.getAttribute('data-controller')   // "__plugin/JavdbPlaylistsjs185"
+controllerUrl = controllerUrl.substring('__plugin/'.length)   // "JavdbPlaylistsjs185"
+controllerUrl = Dashboard.getPluginUrl(controllerUrl)         // "configurationpage?name=JavdbPlaylistsjs185"
+apiUrl = api.getUri(`/web/${controllerUrl}`)                  // "/web/configurationpage?name=JavdbPlaylistsjs185"
 importModule(apiUrl)
 ```
 
@@ -264,11 +264,11 @@ importModule(apiUrl)
 
 ```html
 <!-- 对：只写页名 -->
-data-controller="__plugin/JavdbPlaylistsjs182"
+data-controller="__plugin/JavdbPlaylistsjs185"
 ```
 
 因为 URL 固定成 `?name=页名`，**没法用 `?v=` 破缓存**。需要让浏览器丢掉旧模块时，
-改页名本身（`JavdbPlaylistsjs182` → `...183`），并同步改两处：
+改页名本身（`JavdbPlaylistsjs185` → `...186`），并同步改两处：
 `Plugin.ConfigScriptPage` 与 `config.html` 的 `data-controller`。
 
 另外，HTML 页要显式标 `IsMainConfigPage = true`：插件卡片的「设置」按钮在多个页里挑入口时，

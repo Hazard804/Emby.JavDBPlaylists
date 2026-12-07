@@ -190,10 +190,24 @@ public sealed class EmbyPlaylistWriter
                     try
                     {
                         internalId = _libraryManager.GetInternalId(result.Id);
+
+                        // 拿不到 InternalId 时可见范围会整个失效（Apply 只能静默跳过），
+                        // 所以多试一条路：把 result.Id 当 GUID 再查一次实体。
+                        if (internalId <= 0 && Guid.TryParse(result.Id, out var createdId))
+                        {
+                            internalId = _libraryManager.GetItemById(createdId)?.InternalId ?? 0;
+                        }
                     }
                     catch (Exception ex)
                     {
                         _logger.Debug($"读取新播放列表的 InternalId 失败：{ex.Message}");
+                    }
+
+                    if (internalId <= 0)
+                    {
+                        _logger.Warn(
+                            $"播放列表「{name}」创建成功但读不回 InternalId：" +
+                            "本轮的可见范围设置会跳过，请在 Emby 里手工核对共享设置。");
                     }
 
                     outcome = new PlaylistWriteResult(
