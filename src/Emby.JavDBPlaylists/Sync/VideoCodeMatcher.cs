@@ -1,0 +1,300 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Emby.JavDBPlaylists.Sync;
+
+/// <summary>番号的分解结果。</summary>
+public readonly struct VideoCodeParts
+{
+    public VideoCodeParts(string prefix, string number, string suffix)
+    {
+        Prefix = prefix;
+        Number = number;
+        Suffix = suffix;
+    }
+
+    public string Prefix { get; }
+
+    public string Number { get; }
+
+    public string Suffix { get; }
+
+    /// <summary>主番号（不含分片后缀），例如 <c>ABC123</c>。</summary>
+    public string PrimaryKey => Prefix + Number;
+
+    /// <summary>完整番号（含分片后缀），例如 <c>ABC123C</c>。</summary>
+    public string FullKey => PrimaryKey + Suffix;
+
+    public bool IsValid => Prefix.Length > 0 && Number.Length > 0;
+}
+
+/// <summary>
+/// 番号归一化与匹配。
+///
+/// 难点在于同一个作品在不同来源里的写法不同：
+/// JavDB 用 <c>ABC-123</c>，Emby 文件名可能是 <c>ABC-123-C.mp4</c>、
+/// <c>[Group] abc_123 4K.mp4</c>、<c>ABC123.mp4</c>。所以匹配不能做字符串相等，
+/// 而是把两边都拆成「前缀 + 数字 + 可选分片后缀」，再按键比较。
+/// </summary>
+public static class VideoCodeMatcher
+{
+    /// <summary>从任意文本里扫描番号候选（用于 Emby 文件名/标题）。</summary>
+    private static readonly Regex CodeScanPattern = new(
+        @"[0-9]?[A-Z][A-Z0-9]{1,11}[-_\s]*\d{2,7}(?:[-_\s]*[A-Z]{1,3}\d{0,2})?",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// 归一化：全角转半角、转大写、去掉所有非字母数字。
+    /// <c>abc-123</c> → <c>ABC123</c>。
+    /// </summary>
+    public static string Normalize(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder(value.Length);
+        foreach (var raw in value)
+        {
+            var ch = ToHalfWidth(raw);
+            if (ch is >= 'a' and <= 'z')
+            {
+                builder.Append((char)(ch - 32));
+            }
+            else if (ch is >= 'A' and <= 'Z' or >= '0' and <= '9')
+            {
+                builder.Append(ch);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>解析番号；非法输入返回 <see cref="VideoCodeParts.IsValid"/> = false。</summary>
+    public static bool TryParse(string? code, out VideoCodeParts parts)
+    {
+        parts = default;
+        var halfWidth = ToHalfWidthString(code ?? string.Empty).Trim();
+        if (halfWidth.Length == 0)
+        {
+            return false;
+        }
+
+        // 先按「分隔符形式」解析：T28-123 / ABC-123-C / FC2-PPV-1234567。
+        // 直接归一化再切会把 T28-123 切成 T + 28123，把 FC2-PPV 切成 PPV。
+        var separated = Regex.Match(
+            halfWidth,
+            @"(?<prefix>[0-9]?[A-Za-z][A-Za-z0-9]{0,11}(?:-[A-Za-z][A-Za-z0-9]{0,11}){0,2})[-_\s]+(?<number>\d{2,7})(?:[-_\s]+(?<suffix>[A-Za-z]{1,3}\d{0,2}))?(?![0-9A-Za-z])",
+            RegexOptions.CultureInvariant);
+
+        if (separated.Success)
+        {
+            parts = new VideoCodeParts(
+                Normalize(separated.Groups["prefix"].Value),
+                separated.Groups["number"].Value,
+                Normalize(separated.Groups["suffix"].Value));
+
+            if (parts.IsValid)
+            {
+                return true;
+            }
+        }
+
+        // 无分隔符（ABC123 / abc123C）：整体归一化后按「字母前缀 + 数字」重新切分。
+        var normalized = Normalize(halfWidth);
+        var match = Regex.Match(
+            normalized,
+            @"^(?<prefix>[0-9]?[A-Z][A-Z0-9]{0,11}?)(?<number>\d{2,7})(?<suffix>[A-Z]{1,3}\d{0,2})?$",
+            RegexOptions.CultureInvariant);
+
+        if (match.Success)
+        {
+            parts = new VideoCodeParts(
+                match.Groups["prefix"].Value,
+                match.Groups["number"].Value,
+                match.Groups["suffix"].Value);
+            return parts.IsValid;
+        }
+
+        // 兜底：整串当作前缀（怪格式），只做整体比较。
+        parts = new VideoCodeParts(normalized, string.Empty, string.Empty);
+        return true;
+    }
+
+    /// <summary>去掉分片后缀，返回主番号（用于「-C 版本」回退搜索）。</summary>
+    public static string ToPrimaryCode(string? code)
+    {
+        return TryParse(code, out var parts) && parts.Number.Length > 0 ? parts.PrimaryKey : Normalize(code);
+    }
+
+    /// <summary>把番号转成 JavDB 常见展示形式（ABC123 → ABC-123）。</summary>
+    public static string ToDisplayCode(string? code)
+    {
+        if (!TryParse(code, out var parts) || parts.Number.Length == 0)
+        {
+            return Normalize(code);
+        }
+
+        var suffix = parts.Suffix.Length > 0 ? "-" + parts.Suffix : string.Empty;
+        return $"{parts.Prefix}-{parts.Number}{suffix}";
+    }
+
+    /// <summary>
+    /// 判断 <paramref name="text"/>（Emby 的 Name / OriginalTitle / 文件名）是否指向目标番号。
+    /// 返回 0 表示不匹配；分数越高越可信，用于多版本排序。
+    /// </summary>
+    public static int Score(string? targetCode, string? text)
+    {
+        if (!TryParse(targetCode, out var target) || target.Number.Length == 0)
+        {
+            return 0;
+        }
+
+        var haystack = Normalize(text);
+        if (haystack.Length == 0)
+        {
+            return 0;
+        }
+
+        // 完整键（含分片）优先：ABC123C 不能只靠 ABC123 命中，否则 C 版和正片会混淆。
+        if (target.FullKey.Length > target.PrimaryKey.Length)
+        {
+            if (string.Equals(haystack, target.FullKey, StringComparison.Ordinal))
+            {
+                return 100;
+            }
+
+            if (ContainsWithBoundary(haystack, target.FullKey))
+            {
+                return 95;
+            }
+        }
+
+        if (string.Equals(haystack, target.PrimaryKey, StringComparison.Ordinal))
+        {
+            return 92;
+        }
+
+        if (ContainsWithBoundary(haystack, target.PrimaryKey))
+        {
+            return 85;
+        }
+
+        // 整体字符串被组名/画质标签粘住时（[Group] abc_123 4K → GROUPABC1234K），
+        // 上面的边界判断会失败。退回「扫描文本里的番号候选」再比一次。
+        foreach (Match match in CodeScanPattern.Matches(ToHalfWidthString(text!)))
+        {
+            if (!TryParse(match.Value, out var candidate) || !candidate.IsValid)
+            {
+                continue;
+            }
+
+            if (string.Equals(candidate.FullKey, target.FullKey, StringComparison.Ordinal))
+            {
+                return 90;
+            }
+
+            if (string.Equals(candidate.PrimaryKey, target.PrimaryKey, StringComparison.Ordinal))
+            {
+                return 84;
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>提取文本里所有看起来像番号的片段（排查日志用）。</summary>
+    public static IReadOnlyList<string> ExtractCandidates(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return Array.Empty<string>();
+        }
+
+        var normalizedInput = ToHalfWidthString(text);
+        var results = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (Match match in CodeScanPattern.Matches(normalizedInput))
+        {
+            if (!TryParse(match.Value, out var parts) || parts.Number.Length == 0)
+            {
+                continue;
+            }
+
+            if (seen.Add(parts.PrimaryKey))
+            {
+                results.Add(parts.PrimaryKey);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// 带边界判断的包含：目标前面不能紧邻字母/数字（避免 XABC123 命中 ABC123），
+    /// 目标后面不能紧邻数字（避免 ABC1234 命中 ABC123），但允许字母后缀（分片）。
+    /// </summary>
+    private static bool ContainsWithBoundary(string haystack, string needle)
+    {
+        if (needle.Length == 0 || needle.Length > haystack.Length)
+        {
+            return false;
+        }
+
+        var index = 0;
+        while (index <= haystack.Length - needle.Length)
+        {
+            var found = haystack.IndexOf(needle, index, StringComparison.Ordinal);
+            if (found < 0)
+            {
+                return false;
+            }
+
+            var beforeOk = found == 0 || !IsAlphaNumeric(haystack[found - 1]);
+            var afterIndex = found + needle.Length;
+            var afterOk = afterIndex >= haystack.Length || !IsDigit(haystack[afterIndex]);
+
+            if (beforeOk && afterOk)
+            {
+                return true;
+            }
+
+            index = found + 1;
+        }
+
+        return false;
+    }
+
+    private static bool IsAlphaNumeric(char ch) =>
+        ch is >= 'A' and <= 'Z' or >= '0' and <= '9';
+
+    private static bool IsDigit(char ch) => ch is >= '0' and <= '9';
+
+    private static char ToHalfWidth(char ch)
+    {
+        if (ch == '\u3000')
+        {
+            return ' ';
+        }
+
+        if (ch is >= '\uFF01' and <= '\uFF5E')
+        {
+            return (char)(ch - 0xFEE0);
+        }
+
+        return ch;
+    }
+
+    private static string ToHalfWidthString(string value)
+    {
+        var builder = new StringBuilder(value.Length);
+        foreach (var ch in value)
+        {
+            builder.Append(ToHalfWidth(ch));
+        }
+
+        return builder.ToString();
+    }
+}

@@ -1,0 +1,244 @@
+using System;
+using System.Collections.Generic;
+using MediaBrowser.Model.Plugins;
+
+namespace Emby.JavDBPlaylists;
+
+/// <summary>
+/// JavDB 片单来源。
+/// </summary>
+public enum JavdbListSource
+{
+    /// <summary>只同步「收藏的清单」（/v1/users/collected_lists）。</summary>
+    Collected = 0,
+
+    /// <summary>只同步「我创建的清单」（/v1/lists/simple）。</summary>
+    Mine = 1,
+
+    /// <summary>两者都同步（按清单 ID 去重）。</summary>
+    Both = 2,
+
+    /// <summary>只同步手工填写的清单 ID。</summary>
+    Manual = 3
+}
+
+/// <summary>
+/// 播放列表更新策略。
+/// </summary>
+public enum PlaylistUpdateMode
+{
+    /// <summary>增量：保留已有条目，只补缺失项（安全，默认）。</summary>
+    Incremental = 0,
+
+    /// <summary>重建：删除旧列表后按源顺序重建（顺序最准，但删除与创建之间有一个窗口期）。</summary>
+    Rebuild = 1
+}
+
+/// <summary>
+/// 插件配置。属性名同时是配置页 JS 里读写的键名，改名必须同步改 config.js。
+/// </summary>
+public class PluginConfiguration : BasePluginConfiguration
+{
+    // ── JavDB 账号 ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// JavDB App API 根地址。源站会换域名，换域名时只改这里。
+    /// </summary>
+    public string JavdbBaseUrl { get; set; } = "https://jdforrepam.com/api";
+
+    /// <summary>JavDB 登录用户名（邮箱或用户名）。</summary>
+    public string JavdbUsername { get; set; } = string.Empty;
+
+    /// <summary>JavDB 登录密码。仅保存在插件配置文件中，不会写入日志。</summary>
+    public string JavdbPassword { get; set; } = string.Empty;
+
+    // ── 片单选择 ──────────────────────────────────────────────────────────
+
+    /// <summary>片单来源。</summary>
+    public JavdbListSource ListSource { get; set; } = JavdbListSource.Collected;
+
+    /// <summary>手工指定的清单 ID，逗号/换行分隔（ListSource=Manual 时生效，也用于 Both 的补充）。</summary>
+    public string ManualListIds { get; set; } = string.Empty;
+
+    /// <summary>只同步这些清单 ID（留空 = 不限制）。</summary>
+    public string IncludeListIds { get; set; } = string.Empty;
+
+    /// <summary>永远跳过这些清单 ID。</summary>
+    public string ExcludeListIds { get; set; } = string.Empty;
+
+    /// <summary>名称必须包含任一关键字（留空 = 不限制），逗号分隔。</summary>
+    public string IncludeNameKeywords { get; set; } = string.Empty;
+
+    /// <summary>名称包含任一关键字就跳过，逗号分隔。</summary>
+    public string ExcludeNameKeywords { get; set; } = string.Empty;
+
+    /// <summary>单次运行最多同步多少个清单（防止一次跑太久）。</summary>
+    public int MaxListsPerRun { get; set; } = 30;
+
+    /// <summary>每个清单最多翻多少页（24 部/页）。50 页 = 1200 部。</summary>
+    public int MaxPagesPerList { get; set; } = 50;
+
+    // ── 限流（核心：登录态请求必须极慢） ──────────────────────────────────
+
+    /// <summary>登录态请求最小间隔（秒）。默认 12 秒，即最慢约 5 次/分钟。</summary>
+    public int AuthRequestMinDelaySeconds { get; set; } = 12;
+
+    /// <summary>登录态请求最大间隔（秒）。默认 20 秒，实际间隔在 [min,max] 内随机。</summary>
+    public int AuthRequestMaxDelaySeconds { get; set; } = 20;
+
+    /// <summary>匿名请求（片单内容）最小间隔（毫秒）。默认 1500ms。</summary>
+    public int AnonymousRequestMinDelayMs { get; set; } = 1500;
+
+    /// <summary>匿名请求最大间隔（毫秒）。默认 3500ms。</summary>
+    public int AnonymousRequestMaxDelayMs { get; set; } = 3500;
+
+    /// <summary>命中 HTTP 429 后的登录态冷却分钟数。</summary>
+    public int RateLimitCooldownMinutes { get; set; } = 10;
+
+    /// <summary>命中 BannedUser / 风控文案后的冷却分钟数。</summary>
+    public int BannedCooldownMinutes { get; set; } = 60;
+
+    // ── Emby 播放列表 ─────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 播放列表名称模板。可用占位符：{name} 清单名、{id} JavDB 清单 ID、{count} 源片单数量。
+    /// 默认带 ID 后缀，保证幂等匹配与同名清单区分。
+    /// </summary>
+    public string PlaylistNameTemplate { get; set; } = "{name} [JavDB:{id}]";
+
+    /// <summary>更新策略。</summary>
+    public PlaylistUpdateMode UpdateMode { get; set; } = PlaylistUpdateMode.Incremental;
+
+    /// <summary>
+    /// 是否把所有清单合并到一个 Emby 播放列表（默认关闭：一个 JavDB 清单对应一个播放列表）。
+    /// </summary>
+    public bool MergeIntoSinglePlaylist { get; set; } = false;
+
+    /// <summary>合并模式下的播放列表名称。</summary>
+    public string MergedPlaylistName { get; set; } = "JavDB 收藏清单";
+
+    /// <summary>增量模式下，是否移除「源清单已不存在」的条目（默认关闭，避免误删手工添加的影片）。</summary>
+    public bool RemoveMissingItems { get; set; } = false;
+
+    /// <summary>
+    /// 播放列表归属用户（Emby 用户名或用户 ID）。留空 = 第一个管理员。
+    /// Emby 的播放列表是全局可见的，但需要一个 owner 才能创建。
+    /// </summary>
+    public string PlaylistOwnerUser { get; set; } = string.Empty;
+
+    /// <summary>同一番号在 Emby 有多个版本（1080p/4K/合集）时，是否全部加入。</summary>
+    public bool MatchMultipleVersions { get; set; } = true;
+
+    // ── 性能与安全 ────────────────────────────────────────────────────────
+
+    /// <summary>Emby 库搜索并发数（Emby 是本地服务，可以并发；JavDB 永远串行）。</summary>
+    public int EmbySearchConcurrency { get; set; } = 4;
+
+    /// <summary>源清单指纹未变化时跳过整个清单（省 JavDB 请求）。</summary>
+    public bool SkipUnchangedPlaylists { get; set; } = true;
+
+    /// <summary>演练模式：只计算不写入 Emby，日志里输出将要做的事。</summary>
+    public bool DryRun { get; set; } = false;
+
+    /// <summary>单次任务最长运行分钟数，超时后优雅停止。</summary>
+    public int MaxRunMinutes { get; set; } = 240;
+
+    /// <summary>输出每个番号的匹配细节（排查用，正常可关）。</summary>
+    public bool VerboseMatchingLog { get; set; } = false;
+
+    /// <summary>同一次运行中，单个清单连续失败多少次后终止整轮（防止账号被封时刷屏）。</summary>
+    public int AbortAfterConsecutiveFailures { get; set; } = 3;
+
+    /// <summary>
+    /// 校验配置并返回错误列表（空列表 = 通过）。配置页保存前也会调用同一套规则的前端版本。
+    /// </summary>
+    public IReadOnlyList<string> Validate()
+    {
+        var errors = new List<string>();
+
+        if (string.IsNullOrWhiteSpace(JavdbBaseUrl) ||
+            !Uri.TryCreate(JavdbBaseUrl, UriKind.Absolute, out var baseUri) ||
+            (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
+        {
+            errors.Add("JavDB API 地址必须是合法的 http/https 绝对地址。");
+        }
+
+        if (ListSource != JavdbListSource.Manual)
+        {
+            if (string.IsNullOrWhiteSpace(JavdbUsername))
+            {
+                errors.Add("未填写 JavDB 用户名（除「仅手工清单」模式外必填）。");
+            }
+
+            if (string.IsNullOrWhiteSpace(JavdbPassword))
+            {
+                errors.Add("未填写 JavDB 密码（除「仅手工清单」模式外必填）。");
+            }
+        }
+
+        if (ListSource == JavdbListSource.Manual && string.IsNullOrWhiteSpace(ManualListIds))
+        {
+            errors.Add("片单来源为「仅手工清单」时，必须填写至少一个清单 ID。");
+        }
+
+        ValidateRange(AuthRequestMinDelaySeconds, AuthRequestMaxDelaySeconds, 5, 600, "登录态请求间隔（秒）", errors);
+        ValidateRange(AnonymousRequestMinDelayMs, AnonymousRequestMaxDelayMs, 200, 120_000, "匿名请求间隔（毫秒）", errors);
+
+        if (MaxListsPerRun < 1 || MaxListsPerRun > 500)
+        {
+            errors.Add("单次最多同步清单数必须在 1-500 之间。");
+        }
+
+        if (MaxPagesPerList < 1 || MaxPagesPerList > 500)
+        {
+            errors.Add("每清单最多页数必须在 1-500 之间。");
+        }
+
+        if (EmbySearchConcurrency < 1 || EmbySearchConcurrency > 16)
+        {
+            errors.Add("Emby 搜索并发必须在 1-16 之间。");
+        }
+
+        if (MaxRunMinutes < 5 || MaxRunMinutes > 1440)
+        {
+            errors.Add("单次任务最长运行时间必须在 5-1440 分钟之间。");
+        }
+
+        if (string.IsNullOrWhiteSpace(PlaylistNameTemplate) || !PlaylistNameTemplate.Contains("{name}"))
+        {
+            errors.Add("播放列表名称模板必须包含 {name} 占位符。");
+        }
+
+        if (MergeIntoSinglePlaylist && string.IsNullOrWhiteSpace(MergedPlaylistName))
+        {
+            errors.Add("合并模式必须填写合并后的播放列表名称。");
+        }
+
+        if (BannedCooldownMinutes < RateLimitCooldownMinutes)
+        {
+            errors.Add("封禁冷却时间不应短于普通限流冷却时间。");
+        }
+
+        return errors;
+    }
+
+    private static void ValidateRange(
+        int min,
+        int max,
+        int allowedMin,
+        int allowedMax,
+        string label,
+        List<string> errors)
+    {
+        if (min < allowedMin || min > allowedMax || max < allowedMin || max > allowedMax)
+        {
+            errors.Add($"{label}必须在 {allowedMin}-{allowedMax} 之间。");
+            return;
+        }
+
+        if (min > max)
+        {
+            errors.Add($"{label}的最小值不能大于最大值（当前 {min} > {max}）。");
+        }
+    }
+}

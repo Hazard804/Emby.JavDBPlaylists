@@ -1,0 +1,168 @@
+using System.Text.RegularExpressions;
+using Emby.JavDBPlaylists;
+using Emby.JavDBPlaylists.Javdb;
+using Emby.JavDBPlaylists.Logging;
+using Emby.JavDBPlaylists.Sync;
+
+var failures = 0;
+var total = 0;
+
+void Check(string label, bool condition, string? detail = null)
+{
+    total++;
+    if (condition)
+    {
+        Console.WriteLine($"  PASS  {label}");
+        return;
+    }
+
+    failures++;
+    Console.WriteLine($"  FAIL  {label}{(detail is null ? string.Empty : " → " + detail)}");
+}
+
+void CheckEqual(string label, string expected, string actual)
+{
+    Check(label, string.Equals(expected, actual, StringComparison.Ordinal), $"expected=[{expected}] actual=[{actual}]");
+}
+
+Console.WriteLine("== Normalize ==");
+CheckEqual("小写", "ABC123", VideoCodeMatcher.Normalize("abc-123"));
+CheckEqual("下划线", "SSIS001", VideoCodeMatcher.Normalize("SSIS_001"));
+CheckEqual("全角", "ABC123", VideoCodeMatcher.Normalize("ＡＢＣ－１２３"));
+CheckEqual("空值", string.Empty, VideoCodeMatcher.Normalize(null));
+Check("含噪声仍包含番号", VideoCodeMatcher.Normalize("[Group] ABC-123 4K").Contains("ABC123"));
+
+Console.WriteLine("== TryParse ==");
+Check("SSIS-001 解析", VideoCodeMatcher.TryParse("SSIS-001", out var p1) && p1.Prefix == "SSIS" && p1.Number == "001" && p1.Suffix == "");
+Check("SSIS-001-C 解析", VideoCodeMatcher.TryParse("SSIS-001-C", out var p2) && p2.PrimaryKey == "SSIS001" && p2.FullKey == "SSIS001C");
+Check("FC2-PPV-1234567 解析", VideoCodeMatcher.TryParse("FC2-PPV-1234567", out var p3) && p3.Number == "1234567");
+Check("T28-123 解析", VideoCodeMatcher.TryParse("T28-123", out var p4) && p4.Prefix == "T28" && p4.Number == "123");
+
+Console.WriteLine("== Score ==");
+Check("精确名", VideoCodeMatcher.Score("ABC-123", "ABC-123") >= 92);
+Check("文件名带后缀", VideoCodeMatcher.Score("ABC-123", "ABC-123.mp4") >= 85);
+Check("带组名前缀", VideoCodeMatcher.Score("ABC-123", "[Group] abc_123 4K") >= 85);
+Check("数字更长不匹配", VideoCodeMatcher.Score("ABC-123", "ABC-1234") == 0);
+Check("前缀扩展不匹配", VideoCodeMatcher.Score("ABC-123", "XABC-123") == 0);
+Check("分片匹配", VideoCodeMatcher.Score("ABC-123", "ABC-123-C") >= 85);
+Check("分片精确优先", VideoCodeMatcher.Score("ABC-123-C", "ABC-123-C") >= 95);
+Check("无关文本", VideoCodeMatcher.Score("ABC-123", "完全无关的标题") == 0);
+Check("空目标", VideoCodeMatcher.Score("", "ABC-123") == 0);
+Check("FC2", VideoCodeMatcher.Score("FC2-PPV-1234567", "FC2-PPV-1234567.mp4") >= 85);
+Check("T28", VideoCodeMatcher.Score("T28-123", "t28-123.mkv") >= 85);
+Check("尾部数字边界", VideoCodeMatcher.Score("ABC-12", "ABC-123") == 0);
+
+Console.WriteLine("== ToDisplayCode / ToPrimaryCode ==");
+CheckEqual("显示形式", "ABC-123", VideoCodeMatcher.ToDisplayCode("ABC123"));
+CheckEqual("主番号", "ABC123", VideoCodeMatcher.ToPrimaryCode("ABC-123-C"));
+CheckEqual("主番号带分隔", "ABC-123", VideoCodeMatcher.ToDisplayCode(VideoCodeMatcher.ToPrimaryCode("ABC-123-C")));
+
+Console.WriteLine("== ExtractCandidates ==");
+var candidates = VideoCodeMatcher.ExtractCandidates("[Group] ABC-123-C 4K 2024");
+Check("扫描出候选", candidates.Contains("ABC123"), string.Join(",", candidates));
+
+Console.WriteLine("== 配置校验 ==");
+var validConfig = new PluginConfiguration
+{
+    JavdbUsername = "user@example.com",
+    JavdbPassword = "secret",
+    ListSource = JavdbListSource.Collected
+};
+Check("默认配置合法", validConfig.Validate().Count == 0, string.Join("；", validConfig.Validate()));
+
+var missingUser = new PluginConfiguration { JavdbPassword = "x" };
+Check("缺用户名报错", missingUser.Validate().Any(e => e.Contains("用户名")));
+
+var inverted = new PluginConfiguration
+{
+    JavdbUsername = "u",
+    JavdbPassword = "p",
+    AuthRequestMinDelaySeconds = 30,
+    AuthRequestMaxDelaySeconds = 10
+};
+Check("间隔倒置报错", inverted.Validate().Any(e => e.Contains("不能大于最大值")));
+
+var manualWithoutIds = new PluginConfiguration { ListSource = JavdbListSource.Manual };
+Check("手工模式缺 ID 报错", manualWithoutIds.Validate().Any(e => e.Contains("清单 ID")));
+
+var badTemplate = new PluginConfiguration
+{
+    JavdbUsername = "u",
+    JavdbPassword = "p",
+    PlaylistNameTemplate = "固定名字"
+};
+Check("模板缺占位符报错", badTemplate.Validate().Any(e => e.Contains("{name}")));
+
+var badUrl = new PluginConfiguration
+{
+    JavdbUsername = "u",
+    JavdbPassword = "p",
+    JavdbBaseUrl = "not-a-url"
+};
+Check("非法地址报错", badUrl.Validate().Any(e => e.Contains("API 地址")));
+
+Console.WriteLine("== 指纹 ==");
+var f1 = SyncStateStore.ComputeFingerprint(new[] { "ABC-123", "SSIS-001", "abc-123" });
+var f2 = SyncStateStore.ComputeFingerprint(new[] { "SSIS-001", "ABC-123" });
+CheckEqual("去重 + 顺序无关", f1, f2);
+Check("不同集合不同指纹", SyncStateStore.ComputeFingerprint(new[] { "ABC-123" }) != f1);
+Check("空集合稳定", SyncStateStore.ComputeFingerprint(Array.Empty<string>()) == SyncStateStore.ComputeFingerprint(new[] { "" }));
+
+Console.WriteLine("== 状态读写 ==");
+var tempDir = Path.Combine(Path.GetTempPath(), "javdb-playlists-tests-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(tempDir);
+try
+{
+    var store = new SyncStateStore(tempDir, SilentLogger.Instance);
+    var state = new SyncState();
+    state.Playlists["abc"] = new PlaylistState
+    {
+        ListId = "abc",
+        ListName = "测试清单",
+        Fingerprint = "f",
+        CodeCount = 3,
+        LastStatus = "success",
+        LastSyncUtc = DateTimeOffset.UtcNow
+    };
+    state.CooldownUntilUtc = DateTimeOffset.UtcNow.AddMinutes(10);
+    state.CooldownReason = "test";
+
+    await store.SaveAsync(state, CancellationToken.None);
+    Check("状态文件已写入", File.Exists(store.FilePath));
+
+    var loaded = store.Load();
+    Check("清单状态可读回", loaded.Playlists.TryGetValue("abc", out var entry) && entry.ListName == "测试清单" && entry.CodeCount == 3);
+    Check("冷却可读回", loaded.CooldownUntilUtc.HasValue && loaded.CooldownReason == "test");
+    Check("临时文件已清理", !File.Exists(store.FilePath + ".tmp"));
+
+    File.WriteAllText(store.FilePath, "{ broken json");
+    var recovered = store.Load();
+    Check("损坏状态回退为空", recovered.Playlists.Count == 0);
+}
+finally
+{
+    try
+    {
+        Directory.Delete(tempDir, recursive: true);
+    }
+    catch
+    {
+        // ignore
+    }
+}
+
+Console.WriteLine("== 签名 ==");
+var signature = JavdbSignature.Create();
+Check("签名格式", Regex.IsMatch(signature, @"^\d{10}\.lpw6vgqzsp\.[0-9a-f]{32}$"), signature);
+var fixedSignature = JavdbSignature.Create(DateTimeOffset.FromUnixTimeSeconds(1700000000));
+Check("签名时间戳可控", fixedSignature.StartsWith("1700000000.", StringComparison.Ordinal), fixedSignature);
+Check("设备标识稳定", JavdbSignature.DeriveDeviceUuid("User") == JavdbSignature.DeriveDeviceUuid("user"));
+Check("不同账号不同设备", JavdbSignature.DeriveDeviceUuid("a") != JavdbSignature.DeriveDeviceUuid("b"));
+Check("设备标识是 UUID", Guid.TryParse(JavdbSignature.DeriveDeviceUuid("user"), out _));
+
+Console.WriteLine();
+Console.WriteLine(failures == 0
+    ? $"全部通过：{total} 项。"
+    : $"失败 {failures} / {total} 项。");
+
+return failures == 0 ? 0 : 1;

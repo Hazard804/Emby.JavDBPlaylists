@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Emby.JavDBPlaylists</AssemblyName>
+    <RootNamespace>Emby.JavDBPlaylists</RootNamespace>
+    <Version>1.0.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>JavDB Playlists</Product>
+    <Description>Sync JavDB collected/custom lists into Emby playlists.</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;NU1701</NoWarn>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <DebugType>none</DebugType>
+    <Deterministic>true</Deterministic>
+    <!--
+      EmbySdkVersion 决定编译所引用的服务端程序集版本。Emby 的插件必须
+      引用 <= 运行时服务器版本 的 SDK，否则 4.9 服务器加载 4.11 编译的
+      DLL 会因程序集版本更高而抛 FileLoadException。
+      默认 = 当前最新稳定版 4.9.1.90（对应 Emby 4.9.x / .NET 8）。
+      需要针对 4.10/4.11 beta 时改这一行即可：4.11.0.18-beta。
+    -->
+    <EmbySdkVersion>4.9.1.90</EmbySdkVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MediaBrowser.Server.Core" Version="$(EmbySdkVersion)" />
+    <PackageReference Include="MediaBrowser.Common" Version="$(EmbySdkVersion)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Configuration\config.html" />
+  </ItemGroup>
+
+</Project>

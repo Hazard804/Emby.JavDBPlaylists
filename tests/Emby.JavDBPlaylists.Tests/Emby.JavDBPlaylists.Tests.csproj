@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Emby.JavDBPlaylists.Tests</AssemblyName>
+    <RootNamespace>Emby.JavDBPlaylists.Tests</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MediaBrowser.Server.Core" Version="4.9.1.90" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\VideoCodeMatcher.cs" Link="VideoCodeMatcher.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\SyncStateStore.cs" Link="SyncStateStore.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Javdb\JavdbSignature.cs" Link="JavdbSignature.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\PluginConfiguration.cs" Link="PluginConfiguration.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Logging\SilentLogger.cs" Link="SilentLogger.cs" />
+  </ItemGroup>
+
+</Project>

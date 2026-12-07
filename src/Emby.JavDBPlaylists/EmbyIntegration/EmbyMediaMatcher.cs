@@ -1,0 +1,207 @@
+using Emby.JavDBPlaylists.Sync;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Logging;
+
+namespace Emby.JavDBPlaylists.EmbyIntegration;
+
+/// <summary>一个被匹配到的 Emby 媒体项。</summary>
+public sealed class MediaMatch
+{
+    public MediaMatch(BaseItem item, int score, string matchedField)
+    {
+        Item = item;
+        Score = score;
+        MatchedField = matchedField;
+    }
+
+    public BaseItem Item { get; }
+
+    public int Score { get; }
+
+    /// <summary>命中的字段（Name / OriginalTitle / Path），用于排查误匹配。</summary>
+    public string MatchedField { get; }
+
+    public long InternalId => Item.InternalId;
+}
+
+/// <summary>
+/// 把 JavDB 番号匹配到 Emby 库里的媒体项。
+///
+/// 只用 ILibraryManager 的本地查询，不走 HTTP、不需要 API Key ——
+/// 这是插件跑在服务器进程内唯一的优势，别浪费。
+/// </summary>
+public sealed class EmbyMediaMatcher
+{
+    private const int SearchLimit = 60;
+
+    private static readonly string[] SearchItemTypes = { "Movie", "Video" };
+
+    private readonly ILibraryManager _libraryManager;
+    private readonly ILogger _logger;
+    private readonly bool _verbose;
+
+    public EmbyMediaMatcher(ILibraryManager libraryManager, ILogger logger, bool verbose)
+    {
+        _libraryManager = libraryManager;
+        _logger = logger;
+        _verbose = verbose;
+    }
+
+    /// <summary>
+    /// 匹配一个番号。
+    /// </summary>
+    /// <param name="code">JavDB 番号。</param>
+    /// <param name="includeMultipleVersions">同一番号的多个版本（1080p/4K/分片）是否都返回。</param>
+    /// <param name="cancellationToken">取消标记（Emby 查询是同步的，只在词间检查）。</param>
+    public IReadOnlyList<MediaMatch> Match(
+        string code,
+        bool includeMultipleVersions,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            return Array.Empty<MediaMatch>();
+        }
+
+        var matches = new Dictionary<long, MediaMatch>();
+
+        foreach (var term in BuildSearchTerms(code))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            IReadOnlyList<BaseItem> items;
+            try
+            {
+                items = Search(term);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Emby 库查询失败（{term}）：{ex.Message}");
+                continue;
+            }
+
+            foreach (var item in items)
+            {
+                var match = Evaluate(code, item);
+                if (match is null)
+                {
+                    continue;
+                }
+
+                if (!matches.TryGetValue(match.InternalId, out var existing) || match.Score > existing.Score)
+                {
+                    matches[match.InternalId] = match;
+                }
+            }
+
+            // 已经用当前词匹配到结果，就不再尝试更宽松的写法：
+            // 宽松词（无分隔符）容易把 ABC-123 和 ABC-1234 混在一起。
+            if (matches.Count > 0)
+            {
+                break;
+            }
+        }
+
+        if (matches.Count == 0)
+        {
+            if (_verbose)
+            {
+                _logger.Debug($"番号 {code} 在 Emby 中未匹配到媒体。");
+            }
+
+            return Array.Empty<MediaMatch>();
+        }
+
+        var ordered = matches.Values
+            .OrderByDescending(m => m.Score)
+            .ThenBy(m => m.Item.SortName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (includeMultipleVersions)
+        {
+            return ordered;
+        }
+
+        var best = ordered[0];
+        return ordered.Where(m => m.Score == best.Score).Take(1).ToList();
+    }
+
+    private IReadOnlyList<BaseItem> Search(string term)
+    {
+        var query = new InternalItemsQuery
+        {
+            SearchTerm = term,
+            IncludeItemTypes = SearchItemTypes,
+            Recursive = true,
+            Limit = SearchLimit
+        };
+
+        return _libraryManager.GetItemList(query) ?? Array.Empty<BaseItem>();
+    }
+
+    private MediaMatch? Evaluate(string code, BaseItem item)
+    {
+        var bestScore = 0;
+        var bestField = string.Empty;
+
+        Consider(VideoCodeMatcher.Score(code, item.Name), "Name", item.Name);
+        Consider(VideoCodeMatcher.Score(code, item.OriginalTitle), "OriginalTitle", item.OriginalTitle);
+
+        if (!string.IsNullOrWhiteSpace(item.Path))
+        {
+            var fileName = Path.GetFileNameWithoutExtension(item.Path);
+            Consider(VideoCodeMatcher.Score(code, fileName), "Path", fileName);
+        }
+
+        return bestScore > 0 ? new MediaMatch(item, bestScore, bestField) : null;
+
+        void Consider(int score, string field, string? value)
+        {
+            if (score <= bestScore)
+            {
+                return;
+            }
+
+            bestScore = score;
+            bestField = field;
+
+            if (_verbose)
+            {
+                _logger.Debug($"番号 {code} 命中 Emby 项 [{field}]={value}（{score} 分）。");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 搜索词从严格到宽松：原番号 → 空格分隔 → 无分隔 → 去分片后缀。
+    /// </summary>
+    private static IEnumerable<string> BuildSearchTerms(string code)
+    {
+        var normalized = (code ?? string.Empty).Trim();
+        if (normalized.Length == 0)
+        {
+            yield break;
+        }
+
+        yield return normalized;
+
+        var spaced = normalized.Replace('-', ' ').Replace('_', ' ');
+        if (!string.Equals(spaced, normalized, StringComparison.Ordinal))
+        {
+            yield return spaced;
+        }
+
+        var compact = VideoCodeMatcher.Normalize(normalized);
+        if (!string.Equals(compact, normalized, StringComparison.OrdinalIgnoreCase))
+        {
+            yield return compact;
+        }
+
+        var primary = VideoCodeMatcher.ToPrimaryCode(normalized);
+        if (!string.Equals(primary, compact, StringComparison.OrdinalIgnoreCase))
+        {
+            yield return VideoCodeMatcher.ToDisplayCode(primary);
+        }
+    }
+}
