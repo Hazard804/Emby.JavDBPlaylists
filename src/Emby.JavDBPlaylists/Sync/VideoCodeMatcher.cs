@@ -25,6 +25,32 @@ public readonly struct VideoCodeParts
     /// <summary>完整番号（含分片后缀），例如 <c>ABC123C</c>。</summary>
     public string FullKey => PrimaryKey + Suffix;
 
+    /// <summary>
+    /// 去掉前导数字的别名键。
+    ///
+    /// JavDB 的片商前缀经常带数字（<c>259LUXU-1234</c>、<c>1PONDO-123456</c>），
+    /// 而 Emby 文件名里常被省略成 <c>LUXU-1234</c>。别名只用于「精确键完全没命中」
+    /// 且「库里该别名唯一」的场景，避免把 259LUXU 和 300LUXU 混在一起。
+    /// </summary>
+    public string AliasKey
+    {
+        get
+        {
+            var index = 0;
+            while (index < Prefix.Length && Prefix[index] is >= '0' and <= '9')
+            {
+                index++;
+            }
+
+            if (index == 0 || index >= Prefix.Length)
+            {
+                return string.Empty;
+            }
+
+            return Prefix[index..] + Number + Suffix;
+        }
+    }
+
     public bool IsValid => Prefix.Length > 0 && Number.Length > 0;
 }
 
@@ -40,7 +66,7 @@ public static class VideoCodeMatcher
 {
     /// <summary>从任意文本里扫描番号候选（用于 Emby 文件名/标题）。</summary>
     private static readonly Regex CodeScanPattern = new(
-        @"[0-9]?[A-Z][A-Z0-9]{1,11}[-_\s]*\d{2,7}(?:[-_\s]*[A-Z]{1,3}\d{0,2})?",
+        @"[0-9]{0,4}[A-Z][A-Z0-9]{1,11}[-_\s]*\d{2,7}(?:[-_\s]*[A-Z]{1,3}\d{0,2})?",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -81,11 +107,12 @@ public static class VideoCodeMatcher
             return false;
         }
 
-        // 先按「分隔符形式」解析：T28-123 / ABC-123-C / FC2-PPV-1234567。
-        // 直接归一化再切会把 T28-123 切成 T + 28123，把 FC2-PPV 切成 PPV。
+        // 先按「分隔符形式」解析：T28-123 / ABC-123-C / FC2-PPV-1234567 / 259LUXU-1234。
+        // 直接归一化再切会把 T28-123 切成 T + 28123，把 FC2-PPV 切成 PPV，
+        // 把 259LUXU-1234 切成空（前缀不是「一个可选数字 + 字母」）。
         var separated = Regex.Match(
             halfWidth,
-            @"(?<prefix>[0-9]?[A-Za-z][A-Za-z0-9]{0,11}(?:-[A-Za-z][A-Za-z0-9]{0,11}){0,2})[-_\s]+(?<number>\d{2,7})(?:[-_\s]+(?<suffix>[A-Za-z]{1,3}\d{0,2}))?(?![0-9A-Za-z])",
+            @"(?<prefix>[0-9]{0,4}[A-Za-z][A-Za-z0-9]{0,11}(?:-[A-Za-z][A-Za-z0-9]{0,11}){0,2})[-_\s]+(?<number>\d{2,7})(?:[-_\s]+(?<suffix>[A-Za-z]{1,3}\d{0,2}))?(?![0-9A-Za-z])",
             RegexOptions.CultureInvariant);
 
         if (separated.Success)
@@ -101,11 +128,12 @@ public static class VideoCodeMatcher
             }
         }
 
-        // 无分隔符（ABC123 / abc123C）：整体归一化后按「字母前缀 + 数字」重新切分。
+        // 无分隔符（ABC123 / abc123C / 259LUXU1234）：整体归一化后按「字母前缀 + 数字」重新切分。
+        // prefix 必须以字母结尾 —— 否则贪婪匹配会把 ABC123 切成 ABC1 + 23。
         var normalized = Normalize(halfWidth);
         var match = Regex.Match(
             normalized,
-            @"^(?<prefix>[0-9]?[A-Z][A-Z0-9]{0,11}?)(?<number>\d{2,7})(?<suffix>[A-Z]{1,3}\d{0,2})?$",
+            @"^(?<prefix>[0-9]{0,4}[A-Z](?:[A-Z0-9]*[A-Z])?)(?<number>\d{2,7})(?<suffix>[A-Z]{1,3}\d{0,2})?$",
             RegexOptions.CultureInvariant);
 
         if (match.Success)
@@ -204,21 +232,46 @@ public static class VideoCodeMatcher
         return 0;
     }
 
-    /// <summary>提取文本里所有看起来像番号的片段（排查日志用）。</summary>
-    public static IReadOnlyList<string> ExtractCandidates(string? text)
+    /// <summary>
+    /// 扫描文本里所有可解析的番号片段（保留原始写法，交给调用方再解析）。
+    /// 全库索引靠它把每个媒体的标题/文件名拆成可比较的键。
+    /// </summary>
+    public static IReadOnlyList<string> ScanCodeStrings(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
             return Array.Empty<string>();
         }
 
-        var normalizedInput = ToHalfWidthString(text);
+        var halfWidth = ToHalfWidthString(text);
         var results = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (Match match in CodeScanPattern.Matches(normalizedInput))
+        foreach (Match match in CodeScanPattern.Matches(halfWidth))
         {
-            if (!TryParse(match.Value, out var parts) || parts.Number.Length == 0)
+            if (!TryParse(match.Value, out var parts) || !parts.IsValid)
+            {
+                continue;
+            }
+
+            if (seen.Add(parts.FullKey))
+            {
+                results.Add(match.Value);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>提取文本里所有看起来像番号的片段（排查日志用）。</summary>
+    public static IReadOnlyList<string> ExtractCandidates(string? text)
+    {
+        var results = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in ScanCodeStrings(text))
+        {
+            if (!TryParse(raw, out var parts) || parts.Number.Length == 0)
             {
                 continue;
             }

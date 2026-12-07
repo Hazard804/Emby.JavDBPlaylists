@@ -61,6 +61,37 @@ Console.WriteLine("== ExtractCandidates ==");
 var candidates = VideoCodeMatcher.ExtractCandidates("[Group] ABC-123-C 4K 2024");
 Check("扫描出候选", candidates.Contains("ABC123"), string.Join(",", candidates));
 
+Console.WriteLine("== 带数字前缀的片商番号 ==");
+Check("259LUXU-1234 解析", VideoCodeMatcher.TryParse("259LUXU-1234", out var pLuxu)
+    && pLuxu.Prefix == "259LUXU" && pLuxu.Number == "1234", pLuxu.Prefix + "/" + pLuxu.Number);
+Check("259LUXU 别名", pLuxu.AliasKey == "LUXU1234", pLuxu.AliasKey);
+Check("1PONDO-123456 解析", VideoCodeMatcher.TryParse("1PONDO-123456", out var pPondo)
+    && pPondo.Prefix == "1PONDO" && pPondo.Number == "123456");
+Check("1PONDO 别名", pPondo.AliasKey == "PONDO123456", pPondo.AliasKey);
+Check("T28 无别名", VideoCodeMatcher.TryParse("T28-123", out var pT28) && pT28.AliasKey == string.Empty, pT28.AliasKey);
+Check("259LUXU 精确匹配", VideoCodeMatcher.Score("259LUXU-1234", "259LUXU-1234.mp4") >= 85);
+Check("259LUXU 无分隔匹配", VideoCodeMatcher.Score("259LUXU-1234", "259LUXU1234.mkv") >= 85);
+Check("259LUXU 无前缀不靠 Score 兜底", VideoCodeMatcher.Score("259LUXU-1234", "LUXU-1234.mp4") == 0);
+
+Console.WriteLine("== 库索引键提取 ==");
+var luxuKeys = LibraryCodeKeyBuilder.Build("259LUXU-1234", null, "/media/259LUXU-1234.mp4");
+Check("精确键含完整番号", luxuKeys.Exact.Contains("259LUXU1234"), string.Join(",", luxuKeys.Exact));
+Check("别名键含去数字前缀", luxuKeys.Aliases.Contains("LUXU1234"), string.Join(",", luxuKeys.Aliases));
+
+var splitKeys = LibraryCodeKeyBuilder.Build("ABC-123-C", null, null);
+Check("分片完整键", splitKeys.Exact.Contains("ABC123C"), string.Join(",", splitKeys.Exact));
+Check("分片主键", splitKeys.Exact.Contains("ABC123"), string.Join(",", splitKeys.Exact));
+
+var pathOnlyKeys = LibraryCodeKeyBuilder.Build("中文字幕标题", null, "/media/SSIS-001 4K.mkv");
+Check("仅路径也能提取", pathOnlyKeys.Exact.Contains("SSIS001"), string.Join(",", pathOnlyKeys.Exact));
+
+var emptyKeys = LibraryCodeKeyBuilder.Build("完全无关的标题", null, "/media/movie.mkv");
+Check("无番号时为空", emptyKeys.IsEmpty);
+
+var collectionKeys = LibraryCodeKeyBuilder.Build("ABC-123 + DEF-456 合集", null, null);
+Check("合集标题提取多个", collectionKeys.Exact.Contains("ABC123") && collectionKeys.Exact.Contains("DEF456"),
+    string.Join(",", collectionKeys.Exact));
+
 Console.WriteLine("== 配置校验 ==");
 var validConfig = new PluginConfiguration
 {

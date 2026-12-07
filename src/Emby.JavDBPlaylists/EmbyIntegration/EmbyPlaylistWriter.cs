@@ -201,35 +201,35 @@ public sealed class EmbyPlaylistWriter
 
     private User ResolveOwner()
     {
-#pragma warning disable CS0618 // IUserManager.Users 在 4.9 已标记过时，但它是 4.9 唯一可用的整表入口。
-        var users = _userManager.Users.ToList();
-#pragma warning restore CS0618
-        if (users.Count == 0)
-        {
-            throw new InvalidOperationException("Emby 中没有任何用户，无法创建播放列表。");
-        }
-
         var configured = _ownerUser.Trim();
         if (configured.Length > 0)
         {
+            // 先用 IUserManager 的精确查询，避免每次都把整表拉出来。
             if (Guid.TryParse(configured, out var userId))
             {
-                var byId = users.FirstOrDefault(u => u.Id == userId);
+                var byId = _userManager.GetUserById(userId);
                 if (byId is not null)
                 {
                     return byId;
                 }
             }
 
-            var byName = users.FirstOrDefault(u =>
-                string.Equals(u.Name, configured, StringComparison.OrdinalIgnoreCase));
-
+            var byName = _userManager.GetUserByName(configured);
             if (byName is not null)
             {
                 return byName;
             }
 
             _logger.Warn($"配置的播放列表归属用户「{configured}」不存在，回退到第一个管理员。");
+        }
+
+#pragma warning disable CS0618 // IUserManager.Users 在 4.9 已标记过时，但它是 4.9 唯一可用的整表入口。
+        var users = _userManager.Users.ToList();
+#pragma warning restore CS0618
+
+        if (users.Count == 0)
+        {
+            throw new InvalidOperationException("Emby 中没有任何用户，无法创建播放列表。");
         }
 
         return users.FirstOrDefault(u => u.Policy?.IsAdministrator == true) ?? users[0];

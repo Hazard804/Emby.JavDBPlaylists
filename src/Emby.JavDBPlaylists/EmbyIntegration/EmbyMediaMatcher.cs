@@ -73,7 +73,7 @@ public sealed class EmbyMediaMatcher
             IReadOnlyList<BaseItem> items;
             try
             {
-                items = Search(term);
+                items = Search(term, cancellationToken);
             }
             catch (Exception ex)
             {
@@ -127,7 +127,7 @@ public sealed class EmbyMediaMatcher
         return ordered.Where(m => m.Score == best.Score).Take(1).ToList();
     }
 
-    private IReadOnlyList<BaseItem> Search(string term)
+    private IReadOnlyList<BaseItem> Search(string term, CancellationToken cancellationToken)
     {
         var query = new InternalItemsQuery
         {
@@ -137,7 +137,7 @@ public sealed class EmbyMediaMatcher
             Limit = SearchLimit
         };
 
-        return _libraryManager.GetItemList(query) ?? Array.Empty<BaseItem>();
+        return _libraryManager.GetItemList(query, cancellationToken) ?? Array.Empty<BaseItem>();
     }
 
     private MediaMatch? Evaluate(string code, BaseItem item)

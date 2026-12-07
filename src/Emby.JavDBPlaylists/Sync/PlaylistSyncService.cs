@@ -137,6 +137,26 @@ public sealed class PlaylistSyncService
             TimeSpan.FromMinutes(config.BannedCooldownMinutes));
 
         var matcher = new EmbyMediaMatcher(_libraryManager, _logger, config.VerboseMatchingLog);
+
+        // 全库索引：一次拉全库建键表，之后每个番号 O(1) 查表。
+        // 失败不致命 —— 回退到逐个 SearchTerm 搜索（结果仍按标题边界校验）。
+        EmbyLibraryIndex? libraryIndex = null;
+        if (config.UseLibraryIndex)
+        {
+            try
+            {
+                libraryIndex = EmbyLibraryIndex.Build(_libraryManager, _logger, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"构建 Emby 库索引失败，回退到逐条搜索匹配：{ex.Message}");
+            }
+        }
+
         var writer = new EmbyPlaylistWriter(
             _libraryManager,
             _playlistManager,
@@ -173,6 +193,7 @@ public sealed class PlaylistSyncService
                         client,
                         writer,
                         matcher,
+                        libraryIndex,
                         config,
                         lists,
                         state,
@@ -215,6 +236,7 @@ public sealed class PlaylistSyncService
                         client,
                         writer,
                         matcher,
+                        libraryIndex,
                         config,
                         list,
                         state,
@@ -318,6 +340,7 @@ public sealed class PlaylistSyncService
         JavdbApiClient client,
         EmbyPlaylistWriter writer,
         EmbyMediaMatcher matcher,
+        EmbyLibraryIndex? libraryIndex,
         PluginConfiguration config,
         JavdbListInfo list,
         SyncState state,
@@ -383,6 +406,7 @@ public sealed class PlaylistSyncService
 
             var (perListMatched, perListMissing) = await MatchCodesAsync(
                     matcher,
+                    libraryIndex,
                     codes,
                     config,
                     cancellationToken)
@@ -494,6 +518,7 @@ public sealed class PlaylistSyncService
         JavdbApiClient client,
         EmbyPlaylistWriter writer,
         EmbyMediaMatcher matcher,
+        EmbyLibraryIndex? libraryIndex,
         PluginConfiguration config,
         List<JavdbListInfo> lists,
         SyncState state,
@@ -616,6 +641,7 @@ public sealed class PlaylistSyncService
 
         var (mergedMatched, mergedMissing) = await MatchCodesAsync(
                 matcher,
+                libraryIndex,
                 allCodes.ToList(),
                 config,
                 cancellationToken)
@@ -809,11 +835,15 @@ public sealed class PlaylistSyncService
     // ── 工具 ──────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// 批量匹配番号。Emby 是本地查询，可以按配置并发；
+    /// 批量匹配番号。
+    ///
+    /// 优先走全库索引（纯内存查表，不受 Emby 分词影响）；
+    /// 索引不可用时回退到逐条 SearchTerm 搜索，此时按配置并发（本地查询）。
     /// JavDB 侧无论并发多少都走同一个串行限流器，不受这里影响。
     /// </summary>
     private static async Task<(Dictionary<long, MediaMatch> Matched, List<string> Missing)> MatchCodesAsync(
         EmbyMediaMatcher matcher,
+        EmbyLibraryIndex? libraryIndex,
         IReadOnlyList<string> codes,
         PluginConfiguration config,
         CancellationToken cancellationToken)
@@ -826,6 +856,30 @@ public sealed class PlaylistSyncService
             return (matched, missing);
         }
 
+        // ── 索引模式：O(1) 查表，串行即可 ──
+        if (libraryIndex is not null)
+        {
+            foreach (var code in codes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var matches = libraryIndex.Match(code, config.MatchMultipleVersions);
+                if (matches.Count == 0)
+                {
+                    missing.Add(code);
+                    continue;
+                }
+
+                foreach (var match in matches)
+                {
+                    matched.TryAdd(match.InternalId, match);
+                }
+            }
+
+            return (matched, missing);
+        }
+
+        // ── 回退模式：逐条搜索 ──
         var concurrency = Math.Clamp(config.EmbySearchConcurrency, 1, 16);
 
         if (concurrency == 1)

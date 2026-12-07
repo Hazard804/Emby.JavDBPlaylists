@@ -269,6 +269,13 @@
 
                 <div class="checkboxContainer">
                     <label>
+                        <input id="chkUseLibraryIndex" type="checkbox" is="emby-checkbox" />
+                        <span>使用全库索引匹配番号（推荐：不受 Emby 分词影响，259LUXU 这类带数字前缀也能命中）</span>
+                    </label>
+                </div>
+
+                <div class="checkboxContainer">
+                    <label>
                         <input id="chkMultipleVersions" type="checkbox" is="emby-checkbox" />
                         <span>同一番号有多个版本（1080p / 4K / 分片）时全部加入</span>
                     </label>
@@ -447,6 +454,7 @@
                     setValue('txtMergedPlaylistName', config.MergedPlaylistName);
                     setValue('txtPlaylistOwner', config.PlaylistOwnerUser);
                     setValue('txtEmbyConcurrency', config.EmbySearchConcurrency);
+                    setChecked('chkUseLibraryIndex', config.UseLibraryIndex !== false);
                     setChecked('chkMultipleVersions', config.MatchMultipleVersions);
                     setChecked('chkSkipUnchanged', config.SkipUnchangedPlaylists);
                     setChecked('chkDryRun', config.DryRun);
@@ -484,6 +492,7 @@
                     config.MergedPlaylistName = getValue('txtMergedPlaylistName').trim();
                     config.PlaylistOwnerUser = getValue('txtPlaylistOwner').trim();
                     config.EmbySearchConcurrency = getInt('txtEmbyConcurrency', 4);
+                    config.UseLibraryIndex = isChecked('chkUseLibraryIndex');
                     config.MatchMultipleVersions = isChecked('chkMultipleVersions');
                     config.SkipUnchangedPlaylists = isChecked('chkSkipUnchanged');
                     config.DryRun = isChecked('chkDryRun');

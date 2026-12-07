@@ -131,7 +131,14 @@ public class PluginConfiguration : BasePluginConfiguration
 
     // ── 性能与安全 ────────────────────────────────────────────────────────
 
-    /// <summary>Emby 库搜索并发数（Emby 是本地服务，可以并发；JavDB 永远串行）。</summary>
+    /// <summary>
+    /// 用「全库索引」匹配番号（推荐）。
+    /// 关闭后回退为逐条 SearchTerm 搜索 —— 后者受 Emby 分词影响，259LUXU-1234 这类
+    /// 带数字前缀的番号容易搜不到。
+    /// </summary>
+    public bool UseLibraryIndex { get; set; } = true;
+
+    /// <summary>Emby 库搜索并发数（仅索引构建失败、回退搜索时生效）。</summary>
     public int EmbySearchConcurrency { get; set; } = 4;
 
     /// <summary>源清单指纹未变化时跳过整个清单（省 JavDB 请求）。</summary>
