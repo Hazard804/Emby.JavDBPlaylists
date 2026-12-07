@@ -8,7 +8,7 @@
 <div id="JavdbPlaylistsConfigPage"
      data-role="page"
      class="page type-interior pluginConfigurationPage"
-     data-controller="__plugin/configurationpage?name=JavdbPlaylistsjs&amp;v=1.8.1"
+     data-controller="__plugin/JavdbPlaylistsjs182"
      data-title="JavDB Playlists"
      data-require="emby-input,emby-button,emby-checkbox,emby-select,emby-textarea">
 
@@ -570,6 +570,37 @@
                     <input id="txtUpdateApiBaseUrl" type="text" is="emby-input" />
                     <div class="fieldDescription">
                         默认 <code>https://api.github.com</code>。GitHub 访问不了时改成可用的镜像。
+                    </div>
+                </div>
+
+                <div class="jp-grid">
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="selUpdateCheckMode">检查更新方式</label>
+                        <select id="selUpdateCheckMode" is="emby-select" class="emby-select">
+                            <option value="auto">auto — 先 API，限流/失败自动切直链</option>
+                            <option value="direct">direct — 只用 Release 直链（不消耗 API 配额）</option>
+                            <option value="api">api — 只用 GitHub API</option>
+                        </select>
+                        <div class="fieldDescription">
+                            GitHub API 未认证只有 <b>60 次/小时/IP</b>，被限流时用 <code>direct</code> 或保持
+                            <code>auto</code> 即可绕开。直链走的是普通下载跳转，与 API 配额无关。
+                        </div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="txtUpdateAssetName">Release 资产名</label>
+                        <input id="txtUpdateAssetName" type="text" is="emby-input" />
+                        <div class="fieldDescription">默认 <code>Emby.JavDBPlaylists.dll</code>，直链探测要用它拼地址。</div>
+                    </div>
+                </div>
+
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="txtUpdateWebBaseUrl">Release 直链基址</label>
+                    <input id="txtUpdateWebBaseUrl" type="text" is="emby-input" />
+                    <div class="fieldDescription">
+                        默认 <code>https://github.com</code>。国内可用镜像前缀，例如
+                        <code>https://ghproxy.net/https://github.com</code>。
+                        直链地址形如 <code>{基址}/{仓库}/releases/latest/download/{资产名}</code>。
                     </div>
                 </div>
 

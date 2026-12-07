@@ -48,6 +48,37 @@ public static class PluginUpdateService
 {
     private const string UserAgent = "Emby.JavDBPlaylists-Updater";
 
+    /// <summary>
+    /// 「最新版本」的统一表示：API 与直链两条路都归结到这里。
+    /// <see cref="Version"/> 可能为空 —— 直链在代理直接回 200 时拿不到 tag，
+    /// 只能下载后从 dll 元数据读版本。
+    /// </summary>
+    private sealed class LatestSource
+    {
+        /// <summary>api / direct，仅用于日志与界面提示。</summary>
+        public string Kind { get; init; } = "api";
+
+        public string? Tag { get; init; }
+
+        public Version? Version { get; init; }
+
+        public string AssetUrl { get; init; } = string.Empty;
+
+        public string AssetName { get; init; } = UpdateVersion.DefaultAssetName;
+
+        public string? Digest { get; init; }
+
+        public DateTimeOffset? PublishedAt { get; init; }
+    }
+
+    /// <summary>下载结果：本地路径 + 从 dll 元数据读出的版本。</summary>
+    private sealed class DownloadResult
+    {
+        public string Path { get; init; } = string.Empty;
+
+        public Version? Version { get; init; }
+    }
+
     /// <summary>更新可能从计划任务和配置页同时触发，串行化避免同时换文件。</summary>
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
@@ -79,6 +110,19 @@ public static class PluginUpdateService
     })
     {
         Timeout = TimeSpan.FromSeconds(120)
+    };
+
+    /// <summary>
+    /// 探测客户端：**不自动跟随重定向** —— 我们要读 302 的 Location 才能拿到 tag，
+    /// 跟随之后只剩 objects.githubusercontent.com 的签名地址，tag 就丢了。
+    /// </summary>
+    private static readonly HttpClient HttpProbe = new(new HttpClientHandler
+    {
+        AllowAutoRedirect = false,
+        AutomaticDecompression = DecompressionMethods.All
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(30)
     };
 
     /// <summary>当前插件版本。</summary>
@@ -254,11 +298,16 @@ public static class PluginUpdateService
                 };
             }
 
-            GitHubRelease release;
+            // ── 解析最新版本来源 ─────────────────────────────────────────────
+            //
+            // 默认优先 GitHub API（能拿到 digest 与发布时间），但 API 有配额：
+            // 未认证只有 60 次/小时/IP，超了就是 403/429。此时自动切到 Release 直链：
+            //   HEAD github.com/{repo}/releases/latest/download/{dll}
+            // 这一跳是 302，Location 里就带着 tag，完全不经过 api.github.com。
+            LatestSource source;
             try
             {
-                release = await FetchLatestAsync(config, logger, cancellationToken).ConfigureAwait(false)
-                          ?? throw new InvalidOperationException("GitHub 返回了空的 Release。");
+                source = await ResolveLatestAsync(config, logger, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -283,35 +332,28 @@ public static class PluginUpdateService
             }
 
             state.LastCheckUtc = DateTimeOffset.UtcNow;
-
-            var latestVersion = UpdateVersion.ParseTag(release.TagName);
-            var latestText = UpdateVersion.Describe(latestVersion);
-
-            if (latestVersion is null)
+            if (source.PublishedAt is { } publishedAt)
             {
-                state.LastStatus = "failed";
-                state.LastMessage = $"无法解析版本号：{release.TagName}";
-                await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
-
-                return new UpdateOutcome
-                {
-                    Status = "failed",
-                    Message = state.LastMessage,
-                    CurrentVersion = currentText
-                };
+                state.LatestPublishedUtc = publishedAt;
             }
 
-            state.LatestVersion = latestText;
-            state.LatestPublishedUtc = release.PublishedAt;
+            var latestVersion = source.Version;
+            var latestText = latestVersion is null ? string.Empty : UpdateVersion.Describe(latestVersion);
 
-            if (!UpdateVersion.IsNewer(release.TagName, currentVersion))
+            if (latestText.Length > 0)
+            {
+                state.LatestVersion = latestText;
+            }
+
+            // 直链 HEAD 已经给出 tag 时先判定，避免白下载 300KB。
+            if (latestVersion is not null && !UpdateVersion.IsNewer(latestVersion, currentVersion))
             {
                 state.LastStatus = "up-to-date";
                 state.LastMessage = $"已是最新版本 {currentText}。";
                 state.PendingRestart = false;
                 await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
 
-                logger.Info($"插件已是最新版本（{currentText}，远端 {latestText}）。");
+                logger.Info($"插件已是最新版本（{currentText}，远端 {latestText}，来源={source.Kind}）。");
                 return new UpdateOutcome
                 {
                     Status = "up-to-date",
@@ -321,16 +363,18 @@ public static class PluginUpdateService
                 };
             }
 
-            logger.Info($"发现插件新版本：{latestText}（当前 {currentText}），开始下载。");
+            logger.Info(latestText.Length > 0
+                ? $"发现插件新版本：{latestText}（当前 {currentText}），来源={source.Kind}，开始下载。"
+                : $"检测到插件更新候选（直链未给出 tag，版本将在下载后从 dll 元数据读取），当前 {currentText}。");
 
             // 已经下过同一个版本就不用重复下载（手动检查 + 计划任务都可能触发）。
-            var stagedFile = ResolveStagedFile(stateDirectory, state);
-            if (stagedFile is null ||
-                !string.Equals(state.StagedVersion, latestText, StringComparison.OrdinalIgnoreCase))
+            var stagedFile = ResolveStagedFile(stateDirectory, state, latestText);
+            if (stagedFile is null || latestText.Length == 0)
             {
-                stagedFile = await DownloadAsync(config, release, latestText, stateDirectory, logger, cancellationToken)
+                var download = await DownloadAsync(config, source, latestText, stateDirectory, logger, cancellationToken)
                     .ConfigureAwait(false);
-                if (stagedFile is null)
+
+                if (download is null)
                 {
                     state.LastStatus = "failed";
                     state.LastMessage = "下载失败或文件校验不通过（详见日志）。";
@@ -341,12 +385,63 @@ public static class PluginUpdateService
                         Status = "failed",
                         Message = state.LastMessage,
                         CurrentVersion = currentText,
-                        LatestVersion = latestText
+                        LatestVersion = state.LatestVersion
                     };
+                }
+
+                stagedFile = download.Path;
+
+                // 版本未知（代理直回 200 / 无 tag）：以 dll 里写的版本为准 ——
+                // 这才是「实际将要运行的东西」，比 tag 更可信。
+                if (latestVersion is null)
+                {
+                    if (download.Version is null)
+                    {
+                        TryDelete(stagedFile, logger);
+                        state.LastStatus = "failed";
+                        state.LastMessage = "下载到的 dll 读不出程序集版本，已丢弃（详见日志）。";
+                        await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+
+                        return new UpdateOutcome
+                        {
+                            Status = "failed",
+                            Message = state.LastMessage,
+                            CurrentVersion = currentText
+                        };
+                    }
+
+                    latestVersion = download.Version;
+                    latestText = UpdateVersion.Describe(latestVersion);
+                    state.LatestVersion = latestText;
+
+                    if (!UpdateVersion.IsNewer(latestVersion, currentVersion))
+                    {
+                        TryDelete(stagedFile, logger);
+                        state.LastStatus = "up-to-date";
+                        state.LastMessage = $"已是最新版本 {currentText}。";
+                        await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+
+                        logger.Info($"直链下载后判定：dll 版本 {latestText} 不比当前 {currentText} 新，已丢弃。");
+                        return new UpdateOutcome
+                        {
+                            Status = "up-to-date",
+                            Message = state.LastMessage,
+                            CurrentVersion = currentText,
+                            LatestVersion = latestText
+                        };
+                    }
+
+                }
+                else if (download.Version is { } actualVersion &&
+                         UpdateVersion.Normalize(actualVersion) != UpdateVersion.Normalize(latestVersion))
+                {
+                    logger.Warn(
+                        $"下载到的 dll 版本（{UpdateVersion.Describe(actualVersion)}）与远端 tag（{latestText}）不一致，以 dll 内容为准。");
                 }
 
                 state.StagedVersion = latestText;
                 state.StagedPath = Path.GetRelativePath(stateDirectory, stagedFile);
+                await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
             }
 
             // 换文件：重启后才会真正加载新 dll。
@@ -438,16 +533,108 @@ public static class PluginUpdateService
 
     // ── 网络 ──────────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// 解析「最新版本」：先 API，失败/限流则降级到 Release 直链（配置 <c>UpdateCheckMode</c> 可强制模式）。
+    ///
+    /// API 的价值是能顺带拿到 <c>digest</c>（SHA256）与发布时间；
+    /// 直链的价值是**不消耗 API 配额** —— <c>api.github.com</c> 未认证只有 60 次/小时/IP。
+    /// </summary>
+    private static async Task<LatestSource> ResolveLatestAsync(
+        PluginConfiguration config,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        var mode = NormalizeCheckMode(config.UpdateCheckMode);
+        var slug = DirectReleaseProbe.RepoSlug(config.UpdateRepository);
+
+        Exception? apiError = null;
+
+        if (mode != "direct")
+        {
+            try
+            {
+                var release = await FetchLatestAsync(config, logger, cancellationToken).ConfigureAwait(false)
+                              ?? throw new InvalidOperationException("GitHub 返回了空的 Release。");
+
+                var pickedName = UpdateVersion.PickAsset(release.AssetNames()) ?? UpdateVersion.DefaultAssetName;
+                var asset = release.FindAsset(pickedName);
+
+                if (asset?.DownloadUrl is null)
+                {
+                    throw new InvalidOperationException($"Release {release.TagName} 里没有找到可下载的 dll 资产。");
+                }
+
+                return new LatestSource
+                {
+                    Kind = "api",
+                    Tag = release.TagName,
+                    Version = UpdateVersion.ParseTag(release.TagName),
+                    AssetUrl = asset.DownloadUrl,
+                    AssetName = pickedName,
+                    Digest = asset.Digest,
+                    PublishedAt = release.PublishedAt
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                apiError = ex;
+
+                if (mode == "api")
+                {
+                    throw;
+                }
+
+                logger.Warn($"GitHub API 不可用（{ex.Message}），改用 Release 直链探测（不消耗 API 配额）。");
+            }
+        }
+
+        var webBase = DirectReleaseProbe.WebBase(config.UpdateWebBaseUrl);
+        var assetName = string.IsNullOrWhiteSpace(config.UpdateAssetName)
+            ? UpdateVersion.DefaultAssetName
+            : config.UpdateAssetName.Trim();
+
+        var url = DirectReleaseProbe.BuildLatestAssetUrl(webBase, slug, assetName);
+        logger.Info($"探测 Release 直链：{url}");
+
+        var probe = await DirectReleaseProbe.HeadAsync(HttpProbe, url, logger, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (probe is null)
+        {
+            throw new InvalidOperationException(
+                apiError is null
+                    ? "Release 直链探测失败（详见日志）。"
+                    : $"GitHub API 失败（{apiError.Message}），Release 直链探测也失败（详见日志）。");
+        }
+
+        return new LatestSource
+        {
+            Kind = "direct",
+            Tag = probe.Tag,
+            Version = UpdateVersion.ParseTag(probe.Tag),
+            AssetUrl = probe.AssetUrl,
+            AssetName = assetName,
+            Digest = null
+        };
+    }
+
+    /// <summary>配置里写的检查方式，非法值一律当 auto。</summary>
+    private static string NormalizeCheckMode(string? mode)
+    {
+        var value = (mode ?? string.Empty).Trim().ToLowerInvariant();
+        return value is "api" or "direct" ? value : "auto";
+    }
+
     private static async Task<GitHubRelease?> FetchLatestAsync(
         PluginConfiguration config,
         ILogger logger,
         CancellationToken cancellationToken)
     {
-        var slug = (config.UpdateRepository ?? string.Empty).Trim().Trim('/');
-        if (slug.Length == 0 || !slug.Contains('/'))
-        {
-            throw new InvalidOperationException($"更新仓库标识「{config.UpdateRepository}」不是 owner/repo 形式。");
-        }
+        var slug = DirectReleaseProbe.RepoSlug(config.UpdateRepository);
 
         var baseUrl = string.IsNullOrWhiteSpace(config.UpdateApiBaseUrl)
             ? "https://api.github.com"
@@ -472,8 +659,14 @@ public static class PluginUpdateService
 
         if (response.StatusCode is HttpStatusCode.Forbidden or (HttpStatusCode)429)
         {
+            var remaining = response.Headers.TryGetValues("X-RateLimit-Remaining", out var values)
+                ? values.FirstOrDefault()
+                : null;
+
             throw new InvalidOperationException(
-                "GitHub API 限流（未登录 60 次/小时）。降低「检查间隔」即可，无需处理。");
+                "GitHub API 限流（未认证 60 次/小时/IP" +
+                (remaining is null ? string.Empty : $"，剩余 {remaining}") +
+                "）。把「检查更新方式」改成 direct 可完全避开 API 配额。");
         }
 
         if (!response.IsSuccessStatusCode)
@@ -495,30 +688,39 @@ public static class PluginUpdateService
         return release;
     }
 
-    private static async Task<string?> DownloadAsync(
+    /// <summary>
+    /// 下载资产到 <c>{state}/updates/{版本}/</c> 并校验。
+    ///
+    /// 校验三层（从弱到强）：
+    /// <list type="number">
+    /// <item>PE 头 + 大小：拦住代理返回的 HTML 错误页；</item>
+    /// <item><c>digest</c>（仅 API 模式有）：SHA256 与 Release 声明一致；</item>
+    /// <item><b>程序集元数据</b>（两条路都有）：文件里的程序集名必须是本插件，并读出版本号 ——
+    /// 这条比 digest 更本质，因为它校验的就是「将来要加载的那个 dll」。</item>
+    /// </list>
+    /// </summary>
+    private static async Task<DownloadResult?> DownloadAsync(
         PluginConfiguration config,
-        GitHubRelease release,
+        LatestSource source,
         string versionText,
         string stateDirectory,
         ILogger logger,
         CancellationToken cancellationToken)
     {
-        var pickedName = UpdateVersion.PickAsset(release.AssetNames());
-        var asset = release.FindAsset(pickedName);
-
-        if (asset?.DownloadUrl is null)
+        if (string.IsNullOrWhiteSpace(source.AssetUrl))
         {
-            logger.Warn($"Release {release.TagName} 里没有找到 {UpdateVersion.DefaultAssetName} 资产。");
+            logger.Warn("没有可用的下载地址。");
             return null;
         }
 
-        var directory = Path.Combine(stateDirectory, "updates", versionText);
+        var folder = versionText.Length > 0 ? versionText : "pending";
+        var directory = Path.Combine(stateDirectory, "updates", folder);
         Directory.CreateDirectory(directory);
 
-        var target = Path.Combine(directory, UpdateVersion.DefaultAssetName);
+        var target = Path.Combine(directory, source.AssetName);
         var partPath = target + ".part";
 
-        using (var request = new HttpRequestMessage(HttpMethod.Get, asset.DownloadUrl))
+        using (var request = new HttpRequestMessage(HttpMethod.Get, source.AssetUrl))
         {
             request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
 
@@ -528,14 +730,14 @@ public static class PluginUpdateService
 
             if (!response.IsSuccessStatusCode)
             {
-                logger.Warn($"下载插件 dll 失败：HTTP {(int)response.StatusCode}。");
+                logger.Warn($"下载插件 dll 失败：HTTP {(int)response.StatusCode}（{source.AssetUrl}）。");
                 return null;
             }
 
-            await using var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             await using var destination = File.Create(partPath);
 
-            await source.CopyToAsync(destination, 81920, cancellationToken).ConfigureAwait(false);
+            await stream.CopyToAsync(destination, 81920, cancellationToken).ConfigureAwait(false);
         }
 
         var length = new FileInfo(partPath).Length;
@@ -552,7 +754,7 @@ public static class PluginUpdateService
             return null;
         }
 
-        if (UpdateVersion.TryParseDigest(asset.Digest, out var expected))
+        if (UpdateVersion.TryParseDigest(source.Digest, out var expected))
         {
             var actual = UpdateVersion.ComputeSha256(partPath);
             if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
@@ -564,13 +766,60 @@ public static class PluginUpdateService
 
             logger.Info($"下载完成并通过 SHA256 校验：{length} 字节。");
         }
-        else
+
+        var (check, version) = CheckAssembly(partPath, logger);
+        if (check == AssemblyCheck.NotOurs)
         {
-            logger.Info($"下载完成（{length} 字节）。该 Release 未提供 digest，仅做了 PE 头与大小校验。");
+            TryDelete(partPath, logger);
+            return null;
         }
 
         File.Move(partPath, target, overwrite: true);
-        return target;
+
+        logger.Info(version is null
+            ? $"下载完成（{length} 字节，来源={source.Kind}）：读不出程序集版本，仅做了 PE 头校验。"
+            : $"下载完成（{length} 字节，程序集版本 {UpdateVersion.Describe(version)}，来源={source.Kind}）。");
+
+        return new DownloadResult { Path = target, Version = version };
+    }
+
+    private enum AssemblyCheck
+    {
+        /// <summary>是本插件（版本可能读不出，但文件名/PE 头都正常）。</summary>
+        Ok,
+
+        /// <summary>能读出元数据，但程序集名不是本插件 —— 绝不能换上去。</summary>
+        NotOurs,
+
+        /// <summary>读不出元数据（文件被裁剪 / 权限），但 PE 头已通过。</summary>
+        Unreadable
+    }
+
+    /// <summary>
+    /// 读下载文件的程序集名与版本。
+    /// 名字对不上说明拿到的不是本插件，必须拒绝 —— 宁可不更新，也不能把别人的 dll 换上去。
+    /// </summary>
+    private static (AssemblyCheck Check, Version? Version) CheckAssembly(string path, ILogger logger)
+    {
+        try
+        {
+            var name = System.Reflection.AssemblyName.GetAssemblyName(path);
+            var expected = typeof(Plugin).Assembly.GetName().Name;
+
+            if (!string.IsNullOrWhiteSpace(expected) &&
+                !string.Equals(name.Name, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                logger.Warn($"下载的文件程序集名是 {name.Name}，不是 {expected}，已丢弃。");
+                return (AssemblyCheck.NotOurs, null);
+            }
+
+            return (AssemblyCheck.Ok, name.Version);
+        }
+        catch (Exception ex)
+        {
+            logger.Warn($"读下载文件的程序集元数据失败（{ex.GetType().Name}）：{ex.Message}");
+            return (AssemblyCheck.Unreadable, null);
+        }
     }
 
     // ── 换文件 ────────────────────────────────────────────────────────────
@@ -746,9 +995,18 @@ public static class PluginUpdateService
         }
     }
 
-    private static string? ResolveStagedFile(string stateDirectory, UpdateState state)
+    /// <summary>
+    /// 复用一个「已经下好且版本对得上」的暂存文件。
+    /// 版本未知时（直链未给 tag）不复用：那种情况必须重新下载并从 dll 读版本。
+    /// </summary>
+    private static string? ResolveStagedFile(string stateDirectory, UpdateState state, string latestText)
     {
-        if (string.IsNullOrWhiteSpace(state.StagedPath))
+        if (string.IsNullOrWhiteSpace(state.StagedPath) || latestText.Length == 0)
+        {
+            return null;
+        }
+
+        if (!string.Equals(state.StagedVersion, latestText, StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }

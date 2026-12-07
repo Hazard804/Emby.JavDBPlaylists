@@ -58,6 +58,9 @@ public static class UpdateVersion
         return parsed is not null && parsed > Normalize(current);
     }
 
+    /// <summary>已解析的版本是否比当前版本新（直链模式下版本来自 dll 元数据，没有 tag）。</summary>
+    public static bool IsNewer(Version candidate, Version current) => Normalize(candidate) > Normalize(current);
+
     /// <summary>
     /// 从 Release 的资产名里挑出插件 dll。
     /// 优先精确匹配；否则挑「以 .dll 结尾且不像符号/压缩包」的第一个；都不像就返回 null。

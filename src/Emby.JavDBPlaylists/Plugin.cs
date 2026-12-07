@@ -24,8 +24,20 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <summary>配置页资源名（与 csproj 的 EmbeddedResource 逻辑名一致）。</summary>
     public const string ConfigPageResource = "Emby.JavDBPlaylists.Configuration.config.html";
 
-    /// <summary>配置页控制器资源名。页面 HTML 通过 <c>data-controller="__plugin/JavdbPlaylistsjs"</c> 引用它。</summary>
+    /// <summary>配置页控制器资源名。页面 HTML 通过 <c>data-controller="__plugin/JavdbPlaylistsjs182"</c> 引用它。</summary>
     public const string ConfigScriptResource = "Emby.JavDBPlaylists.Configuration.config.js";
+
+    /// <summary>
+    /// 控制器页的「页名」。Emby 的加载逻辑是：
+    /// <c>data-controller="__plugin/X"</c> → 去掉前缀得 <c>X</c>
+    /// → <c>Dashboard.getPluginUrl(X)</c> → <c>/web/configurationpage?name=X</c>。
+    ///
+    /// 所以这里只能填纯页名，不能自己拼 <c>configurationpage?name=...</c>（会被二次编码成
+    /// <c>name=configurationpage%3Fname%3D...</c>，服务端查不到页面，视图永远停在 page-hidden，
+    /// 表现就是「插件显示在列表里但点开是空白」）。URL 固定为 <c>?name=页名</c>，
+    /// 也就没法用 <c>?v=</c> 破缓存 —— 需要破缓存时改这个页名，并同步改 config.html 的 data-controller。
+    /// </summary>
+    public const string ConfigScriptPage = "JavdbPlaylistsjs182";
 
     public static Plugin? Instance { get; private set; }
 
@@ -89,6 +101,9 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             {
                 Name = "JavdbPlaylists",
                 EmbeddedResourcePath = ConfigPageResource,
+                // 明确标记「这是插件的设置页」：插件列表里的齿轮/设置按钮会打开它，
+                // 而不是在多个页里随便挑一个（挑到控制器的 .js 页就会是一片空白）。
+                IsMainConfigPage = true,
                 EnableInMainMenu = true,
                 // 同一个页面也挂到「用户设置」里：普通用户点进去只能看到自己的配置。
                 EnableInUserMenu = true,
@@ -98,9 +113,11 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             },
             new PluginPageInfo
             {
-                Name = "JavdbPlaylistsjs",
+                Name = ConfigScriptPage,
                 EmbeddedResourcePath = ConfigScriptResource,
-                EnableInMainMenu = false
+                IsMainConfigPage = false,
+                EnableInMainMenu = false,
+                EnableInUserMenu = false
             }
         };
     }

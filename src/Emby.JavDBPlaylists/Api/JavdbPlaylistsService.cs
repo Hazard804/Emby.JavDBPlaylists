@@ -402,6 +402,8 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             ["autoRestart"] = config.AutoUpdateRestart,
             ["checkHours"] = config.AutoUpdateCheckHours,
             ["repository"] = config.UpdateRepository,
+            ["checkMode"] = config.UpdateCheckMode,
+            ["webBaseUrl"] = config.UpdateWebBaseUrl,
             ["currentVersion"] = UpdateVersion.Describe(PluginUpdateService.CurrentVersion),
             ["latestVersion"] = state.LatestVersion,
             ["lastCheckUtc"] = state.LastCheckUtc?.ToString("O"),

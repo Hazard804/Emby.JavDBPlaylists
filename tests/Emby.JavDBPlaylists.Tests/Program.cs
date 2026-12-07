@@ -630,6 +630,71 @@ finally
     }
 }
 
+Console.WriteLine("== Release 直链（绕开 API 配额）==");
+CheckEqual("latest 资产地址",
+    "https://github.com/a/b/releases/latest/download/Emby.JavDBPlaylists.dll",
+    DirectReleaseProbe.BuildLatestAssetUrl("https://github.com", "a/b", "Emby.JavDBPlaylists.dll"));
+CheckEqual("带 tag 的资产地址",
+    "https://github.com/a/b/releases/download/v1.8.1/Emby.JavDBPlaylists.dll",
+    DirectReleaseProbe.BuildAssetUrl("https://github.com", "a/b", "v1.8.1", "Emby.JavDBPlaylists.dll"));
+CheckEqual("镜像基址保留前缀",
+    "https://ghproxy.net/https://github.com/a/b/releases/latest/download/x.dll",
+    DirectReleaseProbe.BuildLatestAssetUrl("https://ghproxy.net/https://github.com", "a/b", "x.dll"));
+CheckEqual("基址去尾斜杠", "https://github.com", DirectReleaseProbe.WebBase("https://github.com/"));
+CheckEqual("基址空值用默认", DirectReleaseProbe.DefaultWebBaseUrl, DirectReleaseProbe.WebBase("  "));
+
+CheckEqual("从 Location 解析 tag",
+    "v1.8.1",
+    DirectReleaseProbe.ParseTagFromLocation("https://github.com/a/b/releases/download/v1.8.1/Emby.JavDBPlaylists.dll"));
+CheckEqual("Location 带 query 也能解析",
+    "v1.8.1",
+    DirectReleaseProbe.ParseTagFromLocation("https://github.com/a/b/releases/download/v1.8.1/x.dll?token=abc"));
+CheckEqual("Location 带 URL 编码",
+    "v1.8.1+build",
+    DirectReleaseProbe.ParseTagFromLocation("https://github.com/a/b/releases/download/v1.8.1%2Bbuild/x.dll"));
+Check("release 页面不算资产地址", DirectReleaseProbe.ParseTagFromLocation("https://github.com/a/b/releases/tag/v1.8.1") is null);
+Check("登录页不算资产地址", DirectReleaseProbe.ParseTagFromLocation("https://github.com/login?return_to=x") is null);
+Check("空 Location 返回 null", DirectReleaseProbe.ParseTagFromLocation(null) is null);
+Check("只有 marker 无 tag 返回 null", DirectReleaseProbe.ParseTagFromLocation("https://github.com/a/b/releases/download/") is null);
+
+CheckEqual("仓库 slug 去斜杠", "a/b", DirectReleaseProbe.RepoSlug(" a/b "));
+Check("仓库多级路径报错", Throws(() => DirectReleaseProbe.RepoSlug("a/b/c")));
+Check("仓库缺斜杠报错", Throws(() => DirectReleaseProbe.RepoSlug("ab")));
+Check("仓库空值报错", Throws(() => DirectReleaseProbe.RepoSlug("")));
+
+static bool Throws(Action action)
+{
+    try
+    {
+        action();
+        return false;
+    }
+    catch (InvalidOperationException)
+    {
+        return true;
+    }
+}
+
+var directCfg = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", UpdateCheckMode = "direct" };
+Check("direct 模式合法", directCfg.Validate().Count == 0, string.Join("；", directCfg.Validate()));
+
+var apiCfg = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", UpdateCheckMode = "api" };
+Check("api 模式合法", apiCfg.Validate().Count == 0, string.Join("；", apiCfg.Validate()));
+
+var badModeCfg = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", UpdateCheckMode = "whatever" };
+Check("非法模式报错", badModeCfg.Validate().Any(e => e.Contains("检查更新方式")), string.Join("；", badModeCfg.Validate()));
+
+var badWebCfg = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", UpdateWebBaseUrl = "ftp://x" };
+Check("直链基址协议报错", badWebCfg.Validate().Any(e => e.Contains("直链基址")), string.Join("；", badWebCfg.Validate()));
+
+var badAssetCfg = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", UpdateAssetName = "a/b.dll" };
+Check("资产名含斜杠报错", badAssetCfg.Validate().Any(e => e.Contains("资产名")), string.Join("；", badAssetCfg.Validate()));
+
+Check("版本比较：直链版本 9.9.9 比 1.7.0 新",
+    UpdateVersion.IsNewer(new Version(9, 9, 9), new Version(1, 7, 0, 0)));
+Check("版本比较：同版本不算新",
+    !UpdateVersion.IsNewer(new Version(1, 8, 1, 0), new Version(1, 8, 1)));
+
 Console.WriteLine("== 签名 ==");
 var signature = JavdbSignature.Create();
 Check("签名格式", Regex.IsMatch(signature, @"^\d{10}\.lpw6vgqzsp\.[0-9a-f]{32}$"), signature);

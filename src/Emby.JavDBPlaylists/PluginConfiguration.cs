@@ -221,6 +221,27 @@ public class PluginConfiguration : BasePluginConfiguration
     public string UpdateApiBaseUrl { get; set; } = "https://api.github.com";
 
     /// <summary>
+    /// 检查更新的方式：
+    /// <list type="bullet">
+    /// <item><c>auto</c>（默认）：先走 API，失败或被限流时自动切到 Release 直链；</item>
+    /// <item><c>api</c>：只用 API（需要配额，未认证 60 次/小时/IP）；</item>
+    /// <item><c>direct</c>：只用 Release 直链，完全不碰 api.github.com（没有任何 API 配额消耗）。</item>
+    /// </list>
+    /// 直链的原理：<c>github.com/{repo}/releases/latest/download/{dll}</c> 会 302 到带 tag 的地址，
+    /// 一个 HEAD 就能拿到版本号，属于普通网页跳转，与 API 限流无关。
+    /// </summary>
+    public string UpdateCheckMode { get; set; } = "auto";
+
+    /// <summary>
+    /// Release 直链的基址。默认 <c>https://github.com</c>。
+    /// 走镜像时填前缀形式，例如 <c>https://ghproxy.net/https://github.com</c>。
+    /// </summary>
+    public string UpdateWebBaseUrl { get; set; } = "https://github.com";
+
+    /// <summary>Release 里 dll 资产的文件名（直链探测要用它拼地址）。</summary>
+    public string UpdateAssetName { get; set; } = "Emby.JavDBPlaylists.dll";
+
+    /// <summary>
     /// 校验配置并返回错误列表（空列表 = 通过）。配置页保存前也会调用同一套规则的前端版本。
     /// </summary>
     /// <param name="requireCredentials">
@@ -301,6 +322,25 @@ public class PluginConfiguration : BasePluginConfiguration
              (updateUri.Scheme != Uri.UriSchemeHttp && updateUri.Scheme != Uri.UriSchemeHttps)))
         {
             errors.Add("GitHub API 地址必须是合法的 http/https 绝对地址。");
+        }
+
+        var checkMode = (UpdateCheckMode ?? string.Empty).Trim().ToLowerInvariant();
+        if (checkMode is not ("auto" or "api" or "direct"))
+        {
+            errors.Add("检查更新方式必须是 auto（自动降级）/ api（只用 API）/ direct（只用直链）。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(UpdateWebBaseUrl) &&
+            (!Uri.TryCreate(UpdateWebBaseUrl, UriKind.Absolute, out var webUri) ||
+             (webUri.Scheme != Uri.UriSchemeHttp && webUri.Scheme != Uri.UriSchemeHttps)))
+        {
+            errors.Add("Release 直链基址必须是合法的 http/https 绝对地址（默认 https://github.com）。");
+        }
+
+        var assetName = (UpdateAssetName ?? string.Empty).Trim();
+        if (assetName.Length == 0 || assetName.Contains('/') || assetName.Contains('\\'))
+        {
+            errors.Add("Release 资产名不能为空，也不能包含路径分隔符。");
         }
 
         if (MaxRunMinutes < 5 || MaxRunMinutes > 1440)

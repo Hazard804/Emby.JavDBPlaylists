@@ -184,6 +184,9 @@ define([], function () {
             self.setValue('txtAutoUpdateHours', config.AutoUpdateCheckHours || 6);
             self.setValue('txtUpdateRepository', config.UpdateRepository);
             self.setValue('txtUpdateApiBaseUrl', config.UpdateApiBaseUrl);
+            self.setValue('selUpdateCheckMode', config.UpdateCheckMode || 'auto');
+            self.setValue('txtUpdateWebBaseUrl', config.UpdateWebBaseUrl || 'https://github.com');
+            self.setValue('txtUpdateAssetName', config.UpdateAssetName || 'Emby.JavDBPlaylists.dll');
             self.setChecked('chkMultiUser', config.EnableMultiUserPlaylists === true);
             self.setChecked('chkSelfService', config.AllowUserSelfService !== false);
             self.setValue('selDefaultVisibility', self.readEnum(
@@ -244,6 +247,9 @@ define([], function () {
             config.AutoUpdateCheckHours = self.getInt('txtAutoUpdateHours', 6);
             config.UpdateRepository = self.getValue('txtUpdateRepository').trim();
             config.UpdateApiBaseUrl = self.getValue('txtUpdateApiBaseUrl').trim();
+            config.UpdateCheckMode = self.getValue('selUpdateCheckMode') || 'auto';
+            config.UpdateWebBaseUrl = self.getValue('txtUpdateWebBaseUrl').trim();
+            config.UpdateAssetName = self.getValue('txtUpdateAssetName').trim();
             config.EnableMultiUserPlaylists = self.isChecked('chkMultiUser');
             config.AllowUserSelfService = self.isChecked('chkSelfService');
             config.DefaultUserVisibility = self.getValue('selDefaultVisibility');
@@ -559,6 +565,10 @@ define([], function () {
         }
 
         var parts = ['当前版本 ' + (status.currentVersion || '未知')];
+
+        if (status.checkMode) {
+            parts.push('检查方式 ' + status.checkMode);
+        }
 
         if (status.latestVersion && status.latestVersion !== status.currentVersion) {
             parts.push('GitHub 最新 ' + status.latestVersion);
@@ -1037,14 +1047,33 @@ define([], function () {
     // 数据加载改挂 viewshow 事件（CustomCssJS、JavScraper 等插件都是这个写法）。
 
     return function init(view) {
-        var controller = new JavdbPlaylistsConfigController(view);
+        try {
+            var controller = new JavdbPlaylistsConfigController(view);
 
-        view.addEventListener('viewshow', function () {
-            controller.loadIdentity();
-        });
+            view.addEventListener('viewshow', function () {
+                controller.loadIdentity();
+            });
 
-        view.addEventListener('viewhide', function () {
-            Dashboard.hideLoadingMsg();
-        });
+            view.addEventListener('viewhide', function () {
+                Dashboard.hideLoadingMsg();
+            });
+        } catch (e) {
+            // 初始化抛异常会让 Emby 跳过 viewbeforeshow，视图永远停在 page-hidden（表现为「打不开」）。
+            // 这里把异常吃掉并把错误写到页面上 —— 空白页无法排查，错误横幅可以。
+            try {
+                var banner = document.createElement('div');
+                banner.className = 'jp-warn';
+                banner.style.padding = '1em';
+                banner.style.whiteSpace = 'pre-wrap';
+                banner.textContent = '配置页脚本初始化失败：' + (e && e.message ? e.message : e);
+                view.insertBefore(banner, view.firstChild);
+            } catch (ignored) {
+                // 连插入横幅都失败就只能放弃，至少控制台还有记录。
+            }
+
+            if (window.console && console.error) {
+                console.error('[JavDB Playlists] 配置页初始化失败', e);
+            }
+        }
     };
 });

@@ -242,6 +242,40 @@ DisplayName = "JavDB 片单"
 `?EnableInUserMenu=false` 是插件卡片的数据源 —— 两个过滤条件互不影响，
 所以 `EnableInMainMenu = true` 不会把页面从插件列表里挤掉。
 
+#### `data-controller` 只能写页名（v1.8.3 修）
+
+web 客户端的解析链（`viewContainer.js`，Jellyfin 同源实现，Emby 一致）：
+
+```js
+controllerUrl = view.getAttribute('data-controller')   // "__plugin/JavdbPlaylistsjs182"
+controllerUrl = controllerUrl.substring('__plugin/'.length)   // "JavdbPlaylistsjs182"
+controllerUrl = Dashboard.getPluginUrl(controllerUrl)         // "configurationpage?name=JavdbPlaylistsjs182"
+apiUrl = api.getUri(`/web/${controllerUrl}`)                  // "/web/configurationpage?name=JavdbPlaylistsjs182"
+importModule(apiUrl)
+```
+
+`getPluginUrl` 本身就是 `configurationpage?name=${encodeURIComponent(name)}`，**不需要也不能自己拼**。
+写成 `data-controller="__plugin/configurationpage?name=X&v=1"` 会被二次编码成
+`name=configurationpage%3Fname%3DX%26v%3D1`，服务端没有这个页名 → `importModule` 失败 →
+`controllerFactory` 抛错 → `viewbeforeshow` 不被派发 → 视图永远带 `page-hidden`。
+用户看到的现象就是：**插件出现在插件列表里，点设置一片空白**。
+
+```html
+<!-- 对：只写页名 -->
+data-controller="__plugin/JavdbPlaylistsjs182"
+```
+
+因为 URL 固定成 `?name=页名`，**没法用 `?v=` 破缓存**。需要让浏览器丢掉旧模块时，
+改页名本身（`JavdbPlaylistsjs182` → `...183`），并同步改两处：
+`Plugin.ConfigScriptPage` 与 `config.html` 的 `data-controller`。
+
+另外，HTML 页要显式标 `IsMainConfigPage = true`：插件卡片的「设置」按钮在多个页里挑入口时，
+挑到控制器的 `.js` 页同样是一片空白。
+
+最后，控制器工厂里的异常必须自己兜住（`try/catch`），否则异常从 `viewbeforeshow`
+之前逃出去，页面同样打不开，而且没有任何提示。`init()` 里已按这个原则处理：失败时
+在页面顶部插入错误横幅并写 `console.error`。
+
 ---
 
 ## 5. 限流状态机
