@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Emby.JavDBPlaylists.MultiUser;
 using Emby.JavDBPlaylists.Sync;
 using MediaBrowser.Model.Plugins;
 
@@ -103,7 +104,8 @@ public class PluginConfiguration : BasePluginConfiguration
     // ── Emby 播放列表 ─────────────────────────────────────────────────────
 
     /// <summary>
-    /// 播放列表名称模板。可用占位符：{name} 清单名、{id} JavDB 清单 ID、{count} 源片单数量。
+    /// 播放列表名称模板。可用占位符：{name} 清单名、{id} JavDB 清单 ID、{count} 源片单数量、
+    /// {user} 归属用户名（多用户模式建议保留）。
     /// 默认带 ID 后缀，保证幂等匹配与同名清单区分。
     /// </summary>
     public string PlaylistNameTemplate { get; set; } = "{name} [JavDB:{id}]";
@@ -127,6 +129,24 @@ public class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>同一番号在 Emby 有多个版本（1080p/4K/合集）时，是否全部加入。</summary>
     public bool MatchMultipleVersions { get; set; } = true;
+
+    // ── 多用户 ────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 是否启用「每个 Emby 用户一份配置、各自拥有自己的播放列表」。
+    /// 关闭 = 旧行为：整台服务器只有一份配置、一个归属用户。
+    /// 打开但一个用户配置都没有时，仍然按旧行为跑（用全局配置）。
+    /// </summary>
+    public bool EnableMultiUserPlaylists { get; set; } = false;
+
+    /// <summary>
+    /// 是否允许普通用户自助配置自己的片单（账号、开关、名称模板）。
+    /// 可见范围始终只有管理员能改，不受这个开关影响。
+    /// </summary>
+    public bool AllowUserSelfService { get; set; } = true;
+
+    /// <summary>管理员新建用户配置时，默认的可见范围。</summary>
+    public PlaylistVisibility DefaultUserVisibility { get; set; } = PlaylistVisibility.Private;
 
     // ── 性能与安全 ────────────────────────────────────────────────────────
 
@@ -203,7 +223,10 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>
     /// 校验配置并返回错误列表（空列表 = 通过）。配置页保存前也会调用同一套规则的前端版本。
     /// </summary>
-    public IReadOnlyList<string> Validate()
+    /// <param name="requireCredentials">
+    /// 是否要求全局 JavDB 账号。多用户模式下允许全局账号为空 —— 由每个用户自己的配置提供。
+    /// </param>
+    public IReadOnlyList<string> Validate(bool requireCredentials = true)
     {
         var errors = new List<string>();
 
@@ -214,7 +237,7 @@ public class PluginConfiguration : BasePluginConfiguration
             errors.Add("JavDB API 地址必须是合法的 http/https 绝对地址。");
         }
 
-        if (ListSource != JavdbListSource.Manual)
+        if (requireCredentials && ListSource != JavdbListSource.Manual)
         {
             if (string.IsNullOrWhiteSpace(JavdbUsername))
             {
@@ -266,9 +289,9 @@ public class PluginConfiguration : BasePluginConfiguration
             errors.Add("自动更新检查间隔必须在 1-168 小时之间。");
         }
 
-        var repo = (UpdateRepository ?? string.Empty).Trim();
-        if (repo.Length > 0 &&
-            (repo.Count(ch => ch == '/') != 1 || repo.Any(char.IsWhiteSpace) || repo.StartsWith('/') || repo.EndsWith('/')))
+        var repository = (UpdateRepository ?? string.Empty).Trim();
+        if (repository.Length > 0 &&
+            (repository.Count(ch => ch == '/') != 1 || repository.Any(char.IsWhiteSpace) || repository.StartsWith('/') || repository.EndsWith('/')))
         {
             errors.Add("更新仓库必须写成 owner/repo（例如 Hazard804/Emby.JavDBPlaylists）。");
         }
@@ -315,7 +338,27 @@ public class PluginConfiguration : BasePluginConfiguration
             break;
         }
 
+        if (!Enum.IsDefined(typeof(PlaylistVisibility), DefaultUserVisibility))
+        {
+            errors.Add("默认可见范围取值不合法。");
+        }
+
         return errors;
+    }
+
+    /// <summary>
+    /// 生成某个用户的「有效配置」：账号 / 名称模板 / 搜索范围支持按用户覆盖，
+    /// 其余（限流、更新策略、性能参数）沿用全局，避免每个用户都要重配一遍。
+    /// </summary>
+    public PluginConfiguration ForUser(UserPlaylistProfile profile)
+    {
+        var clone = (PluginConfiguration)MemberwiseClone();
+        clone.JavdbUsername = profile.EffectiveUsername(this);
+        clone.JavdbPassword = profile.EffectivePassword(this);
+        clone.PlaylistNameTemplate = profile.EffectiveNameTemplate(this);
+        clone.SearchLibraryIds = profile.EffectiveSearchLibraryIds(this);
+        clone.PlaylistOwnerUser = profile.UserId;
+        return clone;
     }
 
     private static void ValidateRange(

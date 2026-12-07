@@ -74,6 +74,8 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                 Name = "JavdbPlaylists",
                 EmbeddedResourcePath = ConfigPageResource,
                 EnableInMainMenu = true,
+                // 同一个页面也挂到「用户设置」里：普通用户点进去只能看到自己的配置。
+                EnableInUserMenu = true,
                 MenuSection = "server",
                 MenuIcon = "playlist_play",
                 DisplayName = "JavDB 片单"

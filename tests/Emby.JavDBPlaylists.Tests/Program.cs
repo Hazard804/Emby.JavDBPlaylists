@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using Emby.JavDBPlaylists;
 using Emby.JavDBPlaylists.Javdb;
 using Emby.JavDBPlaylists.Logging;
+using Emby.JavDBPlaylists.MultiUser;
 using Emby.JavDBPlaylists.Sync;
 using Emby.JavDBPlaylists.Updater;
 
@@ -341,6 +342,174 @@ finally
     try
     {
         Directory.Delete(tempDir, recursive: true);
+    }
+    catch
+    {
+        // ignore
+    }
+}
+
+Console.WriteLine("== 播放列表命名 ==");
+CheckEqual(
+    "模板含 {user}",
+    "清单 [JavDB_abc] · Bob",
+    PlaylistNaming.Build("{name} [JavDB:{id}] · {user}", "清单", "abc", 3, "Bob"));
+CheckEqual(
+    "模板缺 {user} 自动追加",
+    "清单 [JavDB_abc] · Bob",
+    PlaylistNaming.Build("{name} [JavDB:{id}]", "清单", "abc", 3, "Bob"));
+CheckEqual(
+    "单用户模式不加后缀",
+    "清单 [JavDB_abc]",
+    PlaylistNaming.Build("{name} [JavDB:{id}]", "清单", "abc", 3, null));
+CheckEqual(
+    "已有用户名不重复追加",
+    "清单 · Bob",
+    PlaylistNaming.AppendUserSuffix("清单 · Bob", "Bob"));
+CheckEqual("非法字符替换", "a_b", PlaylistNaming.Sanitize("a/b", "x"));
+
+Console.WriteLine("== 多用户配置 ==");
+CheckEqual(
+    "UID 规范化（带连字符）",
+    "0123456789abcdef0123456789abcdef",
+    UserPlaylistProfile.NormalizeUserId("01234567-89ab-cdef-0123-456789abcdef"));
+CheckEqual(
+    "UID 规范化（大写）",
+    "0123456789abcdef0123456789abcdef",
+    UserPlaylistProfile.NormalizeUserId("0123456789ABCDEF0123456789ABCDEF"));
+CheckEqual("非法 UID 归零", "", UserPlaylistProfile.NormalizeUserId("abc"));
+
+const string userA = "11111111111111111111111111111111";
+const string userB = "22222222222222222222222222222222";
+
+var sharedEmpty = new UserPlaylistProfile { UserId = userA, Visibility = PlaylistVisibility.Shared };
+sharedEmpty.Normalize();
+Check("共享为空自动降级为私有", sharedEmpty.Visibility == PlaylistVisibility.Private);
+
+var sharedDup = new UserPlaylistProfile
+{
+    UserId = userA,
+    Visibility = PlaylistVisibility.Shared,
+    SharedUserIds = new List<string> { userB, userB.ToUpperInvariant(), userA }
+};
+sharedDup.Normalize();
+Check("共享列表去重并剔除自己", sharedDup.SharedUserIds.Count == 1 && sharedDup.SharedUserIds[0] == userB);
+
+var globalConfig = new PluginConfiguration
+{
+    JavdbBaseUrl = "https://example.com/api",
+    JavdbUsername = "global-user",
+    JavdbPassword = "global-pass"
+};
+
+var inherit = new UserPlaylistProfile { UserId = userA };
+Check(
+    "空账号继承全局",
+    inherit.EffectiveUsername(globalConfig) == "global-user" &&
+    inherit.EffectivePassword(globalConfig) == "global-pass");
+Check("继承全局时校验通过", inherit.Validate(globalConfig).Count == 0, string.Join("；", inherit.Validate(globalConfig)));
+
+var halfCredentials = new UserPlaylistProfile { UserId = userA, JavdbUsername = "only-user" };
+Check("只填用户名报错", halfCredentials.Validate(globalConfig).Any(e => e.Contains("都填")));
+
+var profileBadTemplate = new UserPlaylistProfile { UserId = userA, PlaylistNameTemplate = "{id}" };
+Check("模板缺 {name} 报错", profileBadTemplate.Validate(globalConfig).Any(e => e.Contains("{name}")));
+
+var overrides = globalConfig.ForUser(new UserPlaylistProfile
+{
+    UserId = userB,
+    JavdbUsername = "own-user",
+    JavdbPassword = "own-pass",
+    PlaylistNameTemplate = "{name} · {user}",
+    SearchLibraryIds = "1,2"
+});
+Check("用户覆盖账号", overrides.JavdbUsername == "own-user" && overrides.JavdbPassword == "own-pass");
+Check("用户覆盖模板", overrides.PlaylistNameTemplate == "{name} · {user}");
+Check("用户覆盖搜索范围", overrides.SearchLibraryIds == "1,2");
+Check("归属用户指向本人", overrides.PlaylistOwnerUser == userB);
+Check("全局配置未被修改", globalConfig.JavdbUsername == "global-user" && string.IsNullOrEmpty(globalConfig.PlaylistOwnerUser));
+
+var incoming = new UserPlaylistProfile
+{
+    UserId = userA,
+    UserName = "A",
+    Enabled = false,
+    JavdbUsername = "self-user",
+    JavdbPassword = "self-pass",
+    Visibility = PlaylistVisibility.Public,
+    SharedUserIds = new List<string> { userB }
+};
+
+var selfMerge = ProfileAccess.Merge(null, incoming, globalConfig, userA, userA, actorIsAdmin: false, selfServiceAllowed: true);
+Check("普通用户可改自己的开关", !selfMerge.Enabled);
+Check("普通用户可改自己的账号", selfMerge.JavdbUsername == "self-user");
+Check("普通用户不能改可见范围", selfMerge.Visibility == PlaylistVisibility.Private, selfMerge.Visibility.ToString());
+Check("普通用户不能改共享名单", selfMerge.SharedUserIds.Count == 0);
+
+var denied = false;
+try
+{
+    ProfileAccess.Merge(null, incoming, globalConfig, userA, userB, actorIsAdmin: false, selfServiceAllowed: true);
+}
+catch (UnauthorizedAccessException)
+{
+    denied = true;
+}
+Check("普通用户不能改他人", denied);
+
+denied = false;
+try
+{
+    ProfileAccess.Merge(null, incoming, globalConfig, userA, userA, actorIsAdmin: false, selfServiceAllowed: false);
+}
+catch (UnauthorizedAccessException)
+{
+    denied = true;
+}
+Check("关闭自助后普通用户不能写", denied);
+
+var adminMerge = ProfileAccess.Merge(null, incoming, globalConfig, userB, userA, actorIsAdmin: true, selfServiceAllowed: false);
+Check("管理员可改他人可见范围", adminMerge.Visibility == PlaylistVisibility.Public);
+Check("管理员可改共享名单", adminMerge.SharedUserIds.SequenceEqual(new[] { userB }));
+
+Console.WriteLine("== 用户配置读写 ==");
+var profileDir = Path.Combine(Path.GetTempPath(), "javdb-profiles-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var profileStore = new UserProfileStore(profileDir, SilentLogger.Instance);
+    var saved = new UserPlaylistProfile
+    {
+        UserId = userA,
+        UserName = "A",
+        JavdbUsername = "u",
+        JavdbPassword = "p",
+        Visibility = PlaylistVisibility.Shared,
+        SharedUserIds = new List<string> { userB }
+    };
+
+    await profileStore.SaveAsync(saved, CancellationToken.None);
+    Check("配置文件已写入", File.Exists(profileStore.FilePath(userA)));
+
+    var loadedProfile = profileStore.Load(userA);
+    Check(
+        "配置可读回",
+        loadedProfile is not null &&
+        loadedProfile.UserName == "A" &&
+        loadedProfile.Visibility == PlaylistVisibility.Shared);
+    Check(
+        "创建/更新时间已补齐",
+        loadedProfile!.CreatedUtc != default && loadedProfile.UpdatedUtc != default);
+    Check("LoadAll 数量", profileStore.LoadAll().Count == 1);
+
+    File.WriteAllText(profileStore.FilePath(userA), "{ broken");
+    Check("损坏配置跳过", profileStore.LoadAll().Count == 0);
+    Check("删除配置", profileStore.Delete(userA) && !File.Exists(profileStore.FilePath(userA)));
+}
+finally
+{
+    try
+    {
+        Directory.Delete(profileDir, recursive: true);
     }
     catch
     {

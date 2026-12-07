@@ -11,12 +11,14 @@ public sealed class PlaylistWriteResult
     public PlaylistWriteResult(
         string playlistId,
         string playlistName,
+        long internalId,
         int requestedCount,
         int addedCount,
         bool rebuilt)
     {
         PlaylistId = playlistId;
         PlaylistName = playlistName;
+        InternalId = internalId;
         RequestedCount = requestedCount;
         AddedCount = addedCount;
         Rebuilt = rebuilt;
@@ -25,6 +27,9 @@ public sealed class PlaylistWriteResult
     public string PlaylistId { get; }
 
     public string PlaylistName { get; }
+
+    /// <summary>Emby 内部 ID：设置可见范围、追加条目都要用它。</summary>
+    public long InternalId { get; }
 
     /// <summary>本次希望存在于列表里的条目数。</summary>
     public int RequestedCount { get; }
@@ -181,7 +186,23 @@ public sealed class EmbyPlaylistWriter
                         throw new InvalidOperationException($"Emby 未能创建播放列表「{name}」。");
                     }
 
-                    outcome = new PlaylistWriteResult(result.Id, name, distinctIds.Length, result.ItemAddedCount, true);
+                    var internalId = 0L;
+                    try
+                    {
+                        internalId = _libraryManager.GetInternalId(result.Id);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Debug($"读取新播放列表的 InternalId 失败：{ex.Message}");
+                    }
+
+                    outcome = new PlaylistWriteResult(
+                        result.Id,
+                        name,
+                        internalId,
+                        distinctIds.Length,
+                        result.ItemAddedCount,
+                        true);
                     break;
                 }
                 catch (OperationCanceledException)
@@ -202,7 +223,7 @@ public sealed class EmbyPlaylistWriter
 
             lock (_cacheSync)
             {
-                _cache?.Add(new ExistingPlaylist(outcome.PlaylistId, name, 0));
+                _cache?.Add(new ExistingPlaylist(outcome.PlaylistId, name, outcome.InternalId));
             }
 
             _logger.Info($"已创建播放列表「{name}」，加入 {outcome.AddedCount} 项。");
@@ -216,7 +237,69 @@ public sealed class EmbyPlaylistWriter
             .ConfigureAwait(false);
 
         _logger.Info($"已向播放列表「{name}」提交 {distinctIds.Length} 项（增量模式，已有条目保持不变）。");
-        return new PlaylistWriteResult(existing.Id, name, distinctIds.Length, distinctIds.Length, false);
+        return new PlaylistWriteResult(
+            existing.Id,
+            name,
+            existing.InternalId,
+            distinctIds.Length,
+            distinctIds.Length,
+            false);
+    }
+
+    /// <summary>按 Emby 播放列表 ID（GUID N 格式）精确查找。</summary>
+    public ExistingPlaylist? FindPlaylistById(string? playlistId)
+    {
+        var normalized = (playlistId ?? string.Empty).Trim();
+        if (normalized.Length == 0)
+        {
+            return null;
+        }
+
+        return ListPlaylists()
+            .FirstOrDefault(p => string.Equals(p.Id, normalized, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// 名称变了就改名（用户改名、或换了名称模板）。
+    /// 播放列表名最终会落到 m3u 文件名，改名由 Emby 自己处理目录迁移。
+    /// </summary>
+    public void EnsureName(ExistingPlaylist playlist, string expectedName)
+    {
+        if (playlist is null || string.IsNullOrWhiteSpace(expectedName))
+        {
+            return;
+        }
+
+        if (string.Equals(playlist.Name, expectedName, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var item = _libraryManager.GetItemById(playlist.InternalId);
+        if (item is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _logger.Info($"播放列表「{playlist.Name}」改名为「{expectedName}」。");
+            item.Name = expectedName;
+            item.UpdateToRepository(ItemUpdateType.MetadataEdit);
+
+            lock (_cacheSync)
+            {
+                var index = _cache?.FindIndex(p => p.InternalId == playlist.InternalId) ?? -1;
+                if (index >= 0)
+                {
+                    _cache![index] = new ExistingPlaylist(playlist.Id, expectedName, playlist.InternalId);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"播放列表改名失败（{playlist.Name} → {expectedName}）：{ex.Message}");
+        }
     }
 
     /// <summary>按名称精确查找播放列表（忽略大小写）。</summary>

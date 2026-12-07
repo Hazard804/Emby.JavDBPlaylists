@@ -23,6 +23,10 @@
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\LibraryPathMatcher.cs" Link="LibraryPathMatcher.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\SyncStateStore.cs" Link="SyncStateStore.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Javdb\JavdbSignature.cs" Link="JavdbSignature.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\PlaylistNaming.cs" Link="PlaylistNaming.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\MultiUser\UserPlaylistProfile.cs" Link="UserPlaylistProfile.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\MultiUser\ProfileAccess.cs" Link="ProfileAccess.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\MultiUser\UserProfileStore.cs" Link="UserProfileStore.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\PluginConfiguration.cs" Link="PluginConfiguration.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Updater\UpdateVersion.cs" Link="UpdateVersion.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Updater\GitHubRelease.cs" Link="GitHubRelease.cs" />

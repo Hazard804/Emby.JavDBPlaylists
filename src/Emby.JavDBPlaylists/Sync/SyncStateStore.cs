@@ -94,10 +94,11 @@ public sealed class SyncStateStore
     private readonly ILogger _logger;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
-    public SyncStateStore(string directory, ILogger logger)
+    public SyncStateStore(string directory, ILogger logger, string fileName = "state.json")
     {
         _logger = logger;
-        _filePath = Path.Combine(directory, "state.json");
+        var safeName = string.IsNullOrWhiteSpace(fileName) ? "state.json" : fileName.Trim();
+        _filePath = Path.Combine(directory, safeName);
     }
 
     public string FilePath => _filePath;
@@ -135,6 +136,12 @@ public sealed class SyncStateStore
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var directory = Path.GetDirectoryName(_filePath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
             var json = JsonSerializer.Serialize(state, SerializerOptions);
             var tempPath = _filePath + ".tmp";
 

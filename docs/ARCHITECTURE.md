@@ -687,3 +687,130 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 - 配置页展示「未命中番号」列表，支持一键导出
 - 可选的 webhook 通知（同步完成/失败）
 - 自动更新走 Emby 官方 catalog（需要发布到官方仓库）
+
+---
+
+## 13. 多用户与可见范围（v1.8.0）
+
+### 13.1 数据模型
+
+```
+<插件数据>/users/
+├── profile-<userId>.json      UserPlaylistProfile
+└── state-<userId>.json        该用户的 SyncState（Playlists / LastRun）
+<插件数据>/state.json          全局冷却 + 单用户模式的 SyncState
+```
+
+`UserPlaylistProfile` 只放「每个用户可能不同」的字段：
+
+| 字段 | 是否可由普通用户改 | 说明 |
+| --- | --- | --- |
+| `Enabled` | 是 | 是否参与定时同步 |
+| `JavdbUsername` / `JavdbPassword` | 是 | 留空 = 继承全局账号 |
+| `PlaylistNameTemplate` | 是 | 留空 = 继承全局模板 |
+| `Visibility` | 否（仅管理员） | Private / Shared / Public |
+| `SharedUserIds` | 否（仅管理员） | Shared 模式下的只读用户集合 |
+| `SearchLibraryIds` | 否（仅管理员） | 留空 = 继承全局搜索范围 |
+
+其余参数（限流、索引分页、更新策略、单次运行上限……）沿用全局配置，
+`PluginConfiguration.ForUser(profile)` 用 `MemberwiseClone` 生成「有效配置」，不改全局对象。
+
+### 13.2 权限判定
+
+`ProfileAccess` 是纯函数，API 层只调它，不自己写 if：
+
+```
+CanWrite(actorIsAdmin, actorIsSelf, selfServiceAllowed)
+    = actorIsAdmin || (actorIsSelf && selfServiceAllowed)
+
+CanChangeVisibility(actorIsAdmin) = actorIsAdmin
+```
+
+`Merge(existing, incoming, ...)` 按权限丢弃越权字段：
+普通用户提交的 `Visibility` / `SharedUserIds` / `SearchLibraryIds` 一律不生效，
+即使伪造 `UserId` 也会被 `actorIsSelf` 拦住。
+
+### 13.3 计划任务的两种模式
+
+```
+config.EnableMultiUserPlaylists && 存在启用中的 profile
+    → RunAllAsync: for each profile → RunAsync(effectiveConfig, profile)
+否则
+    → RunAsync(config)                     // 旧行为，完全不变
+```
+
+`RunAllAsync` 的约束：
+
+1. **串行 + 用户间隔**：共用 JavDB 账号时，连续登录是最明显的机器特征。
+   间隔取 `Random(AuthMin, AuthMax+1)` 秒，与单轮限流同一套参数。
+2. **账号级冷却**：每个用户的 `RunAsync` 读写同一份全局 `state.json` 冷却字段；
+   任一用户撞 429 / 封禁 → 该用户 report.Aborted → 循环 break，后续用户不再发请求。
+3. **配置隔离**：一个用户配置不完整（例如只填了用户名）只跳过该用户，不影响其他用户；
+   失败信息写进 `UserSyncOutcome.Error`，任务日志逐个列出。
+4. **进度切段**：`[i/n, (i+1)/n]` 映射到每个用户内部 0-100 的进度。
+
+### 13.4 播放列表归属与命名
+
+- 创建时 `PlaylistCreationRequest.User = profile 对应的 Emby User`，归属正确。
+- 名称由 `PlaylistNaming.Build` 生成：
+  - 支持 `{name}` / `{id}` / `{count}` / `{user}`；
+  - profile 模式下，模板没有 `{user}` 时自动追加 ` · 用户名`；
+  - 仍走 `Sanitize`（非法文件名替换、180 字符截断）。
+- 查找顺序：`state.EmbyPlaylistId` → 同名列表；找到后 `EnsureName` 负责改名。
+  这样 Emby 用户名改了、或模板改了，也不会留下孤儿列表。
+
+### 13.5 可见范围如何落地
+
+`PlaylistVisibilityService.Apply(internalId, owner, visibility, sharedUserIds)`：
+
+```
+desired = { owner: ManageDelete }
+        + Public  : 所有启用用户 Read
+        + Shared  : 指定用户 Read
+        + Private: 无
+
+1. ILibraryManager.MakePublic / MakePrivate(item, owner)     // Emby 自己的切换
+2. IItemRepository.DeleteUserItemShares(itemId, Write)       // 清掉旧的 Read/Write
+3. ILibraryManager.SaveUserItemShares(desired)               // 重写
+4. item.IsPublic = (visibility == Public); UpdateToRepository(MetadataEdit)
+5. 读回 share 行，若还有未预期用户 → 告警
+```
+
+- `ManageDelete` 保证归属用户永远能删除自己的列表（重建模式依赖这一点）。
+- `DeleteUserItemShares` 只在能解析到 `IItemRepository` 时可用；
+  解析不到时退化为写 `ShareLevel.None`（Emby 读到 None 视为无权限）。
+- 整个 Apply 是幂等的：每轮同步结束都会重写一遍，手工改成「公开」会在下一轮被纠正。
+
+### 13.6 API 与身份
+
+| 路由 | 方法 | 权限 |
+| --- | --- | --- |
+| `/JavdbPlaylists/Me` | GET | 任何登录用户；只返回自己的配置（管理员额外返回用户列表） |
+| `/JavdbPlaylists/Profiles` | GET | 管理员 |
+| `/JavdbPlaylists/Users` | GET | 管理员 |
+| `/JavdbPlaylists/Profile` | POST | 自己（受自助开关限制）/ 管理员 |
+| `/JavdbPlaylists/Profile` | DELETE | 管理员 |
+| `/JavdbPlaylists/Status` | GET | 自己；管理员可带 `?UserId=` |
+| `/JavdbPlaylists/TestConnection` | POST | 自己；管理员可带 `UserId` |
+| `/JavdbPlaylists/UpdateStatus` / `CheckUpdate` | GET/POST | 管理员 |
+
+身份解析顺序：
+
+1. `[AutoInjectProperty] IAuthorizationContext.GetAuthorizationInfo(Request).User`
+2. `[AutoInjectProperty] ISessionContext.GetUser(Request)`
+3. `PluginServiceLocator.Resolve<T>()`（任务启动时把 `IApplicationHost` 挂进来）
+4. 都拿不到 → 返回错误，不做任何读写
+
+刻意不使用「客户端传 UserId 就信」的模型：`UserId` 只作为「目标」，权限永远由服务端根据当前登录用户判定。
+
+### 13.7 失败模式
+
+| 场景 | 行为 |
+| --- | --- |
+| 目标用户不是 Emby 用户 / 已被删除 | POST 拒绝；孤儿配置仍列出，可 DELETE 清理 |
+| 普通用户伪造 `UserId` 改别人 | `ProfileAccess.Merge` 抛 `UnauthorizedAccessException` → 返回错误 |
+| 归属用户未开「允许共享个人内容」 | MakePublic/MakePrivate 失败只告警；仍写 share 行，日志可见 |
+| 共享关系删不干净 | 读回检测，日志列出未预期用户 ID |
+| 一个用户配置错误 | 只跳过该用户，其他用户继续 |
+| JavDB 账号被封 | 全局冷却，本轮剩余用户全部跳过 |
+| 管理员关闭多用户但还留着 profile 文件 | 回退单用户模式，profile 文件保留不删（下次打开可继续用） |

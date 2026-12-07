@@ -8,12 +8,120 @@
 <div id="JavdbPlaylistsConfigPage"
      data-role="page"
      class="page type-interior pluginConfigurationPage"
-     data-controller="__plugin/configurationpage?name=JavdbPlaylistsjs&amp;v=1.5.1"
+     data-controller="__plugin/configurationpage?name=JavdbPlaylistsjs&amp;v=1.8.0"
      data-title="JavDB Playlists"
      data-require="emby-input,emby-button,emby-checkbox,emby-select,emby-textarea">
 
     <div data-role="content">
         <form id="JavdbPlaylistsForm" class="content-primary" novalidate>
+
+            <div class="jp-section jp-admin-only" id="secMultiUser">
+                <div class="sectionTitleContainer flex align-items-center">
+                    <h2 class="sectionTitle">多用户片单</h2>
+                </div>
+
+                <div class="checkboxContainer">
+                    <label>
+                        <input id="chkMultiUser" type="checkbox" is="emby-checkbox" />
+                        <span>每个 Emby 用户各自一份配置、各自拥有自己的播放列表（关闭 = 全服务器一份配置）</span>
+                    </label>
+                </div>
+
+                <div class="checkboxContainer">
+                    <label>
+                        <input id="chkSelfService" type="checkbox" is="emby-checkbox" />
+                        <span>允许普通用户自助配置（账号 / 开关 / 名称模板）；可见范围始终只有管理员能改</span>
+                    </label>
+                </div>
+
+                <div class="selectContainer">
+                    <label class="selectLabel" for="selDefaultVisibility">新用户的默认可见范围</label>
+                    <select id="selDefaultVisibility" is="emby-select">
+                        <option value="Private">仅归属用户自己（默认）</option>
+                        <option value="Shared">共享给指定用户</option>
+                        <option value="Public">服务器所有用户可见</option>
+                    </select>
+                </div>
+
+                <div class="jp-note">
+                    启用后，计划任务会依次为每个「启用」的用户同步。播放列表名会自动带上归属用户名，
+                    避免不同用户的同名清单互相覆盖。可见范围写的是 Emby 自己的播放列表共享关系，
+                    和手工在「管理协作」里设置的效果一样。
+                </div>
+
+                <div class="fieldDescription">用户概览（点「编辑」把某个用户载入下面的配置区）：</div>
+                <div id="profileOverview" class="jp-library-list">
+                    <span class="jp-note">读取中…</span>
+                </div>
+            </div>
+
+            <div class="jp-section" id="secProfile">
+                <div class="sectionTitleContainer flex align-items-center">
+                    <h2 class="sectionTitle" id="profileSectionTitle">我的片单配置</h2>
+                </div>
+
+                <div class="jp-actions jp-admin-only" style="margin-bottom:0.9em;">
+                    <select id="selProfileUser" is="emby-select" style="max-width:280px;"></select>
+                    <button is="emby-button" type="button" class="raised" id="btnProfileReload">
+                        <span>刷新</span>
+                    </button>
+                    <span id="profileUserHint" class="jp-note" style="margin:0;"></span>
+                </div>
+
+                <div class="checkboxContainer">
+                    <label>
+                        <input id="chkProfileEnabled" type="checkbox" is="emby-checkbox" />
+                        <span>参与定时同步（关掉后保留已有播放列表，只停止更新）</span>
+                    </label>
+                </div>
+
+                <div class="jp-grid">
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="txtProfileUsername">JavDB 用户名（留空 = 用全局账号）</label>
+                        <input id="txtProfileUsername" type="text" is="emby-input" autocomplete="off" />
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="txtProfilePassword">JavDB 密码（留空 = 沿用已保存的密码 / 全局账号）</label>
+                        <input id="txtProfilePassword" type="password" is="emby-input" autocomplete="new-password" />
+                    </div>
+                </div>
+
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="txtProfileNameTemplate">播放列表名称模板（留空 = 用全局模板）</label>
+                    <input id="txtProfileNameTemplate" type="text" is="emby-input" />
+                    <div class="fieldDescription">
+                        可用 <code>{name}</code>、<code>{id}</code>、<code>{count}</code>、<code>{user}</code>。
+                        多用户模式下若没写 <code>{user}</code>，会自动追加「 · 用户名」。
+                    </div>
+                </div>
+
+                <div class="selectContainer jp-admin-only" id="profileVisibilityRow">
+                    <label class="selectLabel" for="selProfileVisibility">播放列表可见范围</label>
+                    <select id="selProfileVisibility" is="emby-select">
+                        <option value="Private">仅归属用户自己（推荐）</option>
+                        <option value="Shared">共享给指定用户（只读）</option>
+                        <option value="Public">服务器所有用户可见</option>
+                    </select>
+                </div>
+
+                <div id="profileSharedUsers" class="jp-hidden jp-admin-only">
+                    <div class="fieldDescription">勾选可以查看该用户播放列表的其他 Emby 用户（只读，不能编辑）。</div>
+                    <div id="profileSharedUserList" class="jp-library-list"></div>
+                </div>
+
+                <div id="myVisibilityNote" class="jp-note jp-hidden"></div>
+
+                <div class="jp-actions">
+                    <button is="emby-button" type="button" class="raised button-submit" id="btnProfileSave">
+                        <span>保存我的配置</span>
+                    </button>
+                    <button is="emby-button" type="button" class="raised jp-admin-only" id="btnProfileDelete">
+                        <span>删除该用户配置</span>
+                    </button>
+                    <span id="profileEditorHint" class="jp-note" style="margin:0;"></span>
+                </div>
+            </div>
 
             <style>
                 #JavdbPlaylistsConfigPage .jp-section {
@@ -91,9 +199,30 @@
                 #JavdbPlaylistsConfigPage .jp-library-list .jp-note {
                     margin: 0;
                 }
+
+                #JavdbPlaylistsConfigPage .jp-hidden {
+                    display: none !important;
+                }
+
+                #JavdbPlaylistsConfigPage .jp-user-row {
+                    display: flex;
+                    gap: 0.6em;
+                    align-items: center;
+                    padding: 0.35em 0;
+                    border-bottom: 1px solid rgba(128,128,128,0.18);
+                }
+
+                #JavdbPlaylistsConfigPage .jp-user-row:last-child {
+                    border-bottom: 0;
+                }
+
+                #JavdbPlaylistsConfigPage .jp-user-row .jp-user-name {
+                    flex: 1 1 auto;
+                    min-width: 8em;
+                }
             </style>
 
-            <div class="jp-section">
+            <div class="jp-section jp-admin-only">
                 <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">JavDB 账号</h2>
                 </div>
@@ -131,7 +260,7 @@
                 </div>
             </div>
 
-            <div class="jp-section">
+            <div class="jp-section jp-admin-only">
                 <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">清单来源</h2>
                 </div>
@@ -195,7 +324,7 @@
                 </div>
             </div>
 
-            <div class="jp-section">
+            <div class="jp-section jp-admin-only">
                 <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">限流与风控</h2>
                 </div>
@@ -238,7 +367,7 @@
                 </div>
             </div>
 
-            <div class="jp-section">
+            <div class="jp-section jp-admin-only">
                 <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">Emby 播放列表</h2>
                 </div>
@@ -309,7 +438,7 @@
                 </div>
             </div>
 
-            <div class="jp-section">
+            <div class="jp-section jp-admin-only">
                 <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">搜索范围</h2>
                 </div>
@@ -358,7 +487,7 @@
                 </div>
             </div>
 
-            <div class="jp-section">
+            <div class="jp-section jp-admin-only">
                 <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">运行</h2>
                 </div>
@@ -397,7 +526,7 @@
                 </div>
             </div>
 
-            <div class="jp-section">
+            <div class="jp-section jp-admin-only">
                 <div class="sectionTitleContainer flex align-items-center">
                     <h2 class="sectionTitle">自动更新</h2>
                 </div>
@@ -487,9 +616,9 @@
                 </div>
             </div>
 
-            <div>
+            <div class="jp-admin-only">
                 <button is="emby-button" type="submit" class="raised button-submit block" id="btnSave">
-                    <span>保存</span>
+                    <span>保存全局设置</span>
                 </button>
             </div>
 

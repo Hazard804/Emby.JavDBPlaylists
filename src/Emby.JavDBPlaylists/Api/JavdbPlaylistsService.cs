@@ -1,7 +1,11 @@
 using Emby.JavDBPlaylists.Javdb;
 using Emby.JavDBPlaylists.Logging;
+using Emby.JavDBPlaylists.MultiUser;
 using Emby.JavDBPlaylists.Sync;
 using Emby.JavDBPlaylists.Updater;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Services;
 
 namespace Emby.JavDBPlaylists.Api;
@@ -10,12 +14,16 @@ namespace Emby.JavDBPlaylists.Api;
 [Route("/JavdbPlaylists/Status", "GET", Summary = "JavDB 片单同步状态")]
 public sealed class GetJavdbPlaylistsStatus
 {
+    /// <summary>管理员可指定查看某个用户的状态；普通用户只能看自己。</summary>
+    public string? UserId { get; set; }
 }
 
 /// <summary>测试 JavDB 登录（会消耗一次登录态请求，可能需要等待十几秒）。</summary>
 [Route("/JavdbPlaylists/TestConnection", "POST", Summary = "测试 JavDB 登录")]
 public sealed class TestJavdbConnection
 {
+    /// <summary>要测试哪个用户的配置；留空 = 当前登录用户（管理员留空则测全局配置）。</summary>
+    public string? UserId { get; set; }
 }
 
 /// <summary>读取插件自动更新状态（不触发网络请求）。</summary>
@@ -37,8 +45,25 @@ public sealed class CheckPluginUpdate
 /// 这样并发锁、取消、超时、日志都复用 Emby 自己的任务框架，
 /// 而不是在 HTTP 请求线程里跑一个几十分钟的活。
 /// </summary>
-public sealed class JavdbPlaylistsService : IService
+public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
 {
+    /// <summary>当前 HTTP 请求（Emby 注入）。用它来识别调用者身份。</summary>
+    public IRequest Request { get; set; } = null!;
+
+    /// <summary>Emby 的会话/鉴权上下文：能把请求里的 token 换成 User。</summary>
+    [AutoInjectProperty]
+    public ISessionContext? SessionContext { get; set; }
+
+    /// <summary>核心 API 服务用的鉴权上下文；比 ISessionContext 更底层，作为第一优先。</summary>
+    [AutoInjectProperty]
+    public IAuthorizationContext? AuthorizationContext { get; set; }
+
+    [AutoInjectProperty]
+    public IUserManager? UserManager { get; set; }
+
+    [AutoInjectProperty]
+    public ILibraryManager? LibraryManager { get; set; }
+
     public object Get(GetJavdbPlaylistsStatus request)
     {
         var plugin = Plugin.Instance;
@@ -47,9 +72,55 @@ public sealed class JavdbPlaylistsService : IService
             return Error("插件尚未初始化。");
         }
 
+        var actor = CurrentUser();
+        if (actor is null)
+        {
+            return Error("无法识别当前登录用户，请重新登录 Emby 后再试。");
+        }
+
         var config = plugin.Configuration ?? new PluginConfiguration();
-        var store = new SyncStateStore(plugin.StateDirectory, PluginLog.Logger);
-        var state = store.Load();
+        var isAdmin = actor.Policy?.IsAdministrator == true;
+
+        var requestedUserId = string.IsNullOrWhiteSpace(request.UserId)
+            ? QueryValue("UserId")
+            : request.UserId;
+
+        string? targetUserId;
+        if (!string.IsNullOrWhiteSpace(requestedUserId))
+        {
+            targetUserId = UserPlaylistProfile.NormalizeUserId(requestedUserId);
+            if (targetUserId.Length == 0)
+            {
+                return Error("UserId 不是合法的 Emby 用户 ID。");
+            }
+
+            if (!ProfileAccess.IsSelf(actor.Id.ToString("N"), targetUserId) && !isAdmin)
+            {
+                return Error("没有权限查看其他用户的状态。");
+            }
+        }
+        else if (isAdmin && !config.EnableMultiUserPlaylists)
+        {
+            // 旧行为：整台服务器一份状态。
+            targetUserId = null;
+        }
+        else if (isAdmin && config.EnableMultiUserPlaylists)
+        {
+            // 管理员默认看总览（下面会带 userProfiles）。
+            targetUserId = null;
+        }
+        else
+        {
+            targetUserId = actor.Id.ToString("N");
+        }
+
+        var store = ResolveStore();
+        var state = targetUserId is null
+            ? new SyncStateStore(plugin.StateDirectory, PluginLog.Logger).Load()
+            : new SyncStateStore(
+                Path.Combine(plugin.StateDirectory, "users"),
+                PluginLog.Logger,
+                $"state-{targetUserId}.json").Load();
 
         var playlists = state.Playlists.Values
             .OrderByDescending(p => p.LastSyncUtc ?? DateTimeOffset.MinValue)
@@ -66,10 +137,12 @@ public sealed class JavdbPlaylistsService : IService
             })
             .ToList();
 
-        return new Dictionary<string, object?>
+        var result = new Dictionary<string, object?>
         {
             ["ok"] = true,
             ["running"] = Tasks.SyncJavdbPlaylistsTask.IsRunning,
+            ["multiUser"] = config.EnableMultiUserPlaylists,
+            ["targetUserId"] = targetUserId,
             ["cooldown"] = new Dictionary<string, object?>
             {
                 ["untilUtc"] = state.CooldownUntilUtc?.ToString("O"),
@@ -100,8 +173,19 @@ public sealed class JavdbPlaylistsService : IService
                 ["anonymousMaxMs"] = config.AnonymousRequestMaxDelayMs
             },
             ["playlists"] = playlists,
-            ["stateFilePath"] = store.FilePath
+            ["stateFilePath"] = targetUserId is null
+                ? Path.Combine(plugin.StateDirectory, "state.json")
+                : Path.Combine(plugin.StateDirectory, "users", $"state-{targetUserId}.json")
         };
+
+        if (isAdmin && config.EnableMultiUserPlaylists)
+        {
+            result["userProfiles"] = store.LoadAll()
+                .Select(p => BuildProfileSummary(p, plugin))
+                .ToList();
+        }
+
+        return result;
     }
 
     public async Task<object> Post(TestJavdbConnection request)
@@ -112,14 +196,61 @@ public sealed class JavdbPlaylistsService : IService
             return Error("插件尚未初始化。");
         }
 
+        var actor = CurrentUser();
+        if (actor is null)
+        {
+            return Error("无法识别当前登录用户，请重新登录 Emby 后再试。");
+        }
+
+        var isAdmin = actor.Policy?.IsAdministrator == true;
         var config = plugin.Configuration ?? new PluginConfiguration();
-        var errors = config.Validate();
+
+        var targetUserId = UserPlaylistProfile.NormalizeUserId(request.UserId);
+        if (targetUserId.Length == 0)
+        {
+            targetUserId = actor.Id.ToString("N");
+        }
+
+        if (!ProfileAccess.IsSelf(actor.Id.ToString("N"), targetUserId) && !isAdmin)
+        {
+            return Error("没有权限测试其他用户的 JavDB 账号。");
+        }
+
+        // 多用户模式：用自己的（或管理员指定的）那份配置；否则必须管理员才能测全局账号。
+        PluginConfiguration effective;
+        string stateFileName;
+        if (config.EnableMultiUserPlaylists)
+        {
+            var profile = ResolveStore().Load(targetUserId);
+            if (profile is null)
+            {
+                return Error("这个用户还没有保存过片单配置。");
+            }
+
+            effective = config.ForUser(profile);
+            stateFileName = $"state-{targetUserId}.json";
+        }
+        else
+        {
+            if (!isAdmin)
+            {
+                return Error("多用户模式未启用：测试 JavDB 登录是管理员操作。");
+            }
+
+            effective = config;
+            stateFileName = "state.json";
+        }
+
+        var errors = effective.Validate();
         if (errors.Count > 0)
         {
             return Error(string.Join("；", errors));
         }
 
-        var store = new SyncStateStore(plugin.StateDirectory, PluginLog.Logger);
+        var stateDirectory = config.EnableMultiUserPlaylists
+            ? Path.Combine(plugin.StateDirectory, "users")
+            : plugin.StateDirectory;
+        var store = new SyncStateStore(stateDirectory, PluginLog.Logger, stateFileName);
         var state = store.Load();
 
         // 冷却期里「点一下测试」是最容易把封禁续期的操作：这里直接拒发，一个包都不出去。
@@ -133,7 +264,7 @@ public sealed class JavdbPlaylistsService : IService
         // 登录 + 资料两个请求，最坏情况要等两个 20 秒间隔，给 90 秒上限。
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
 
-        var result = await TestLoginAsync(config, timeout.Token).ConfigureAwait(false);
+        var result = await TestLoginAsync(effective, timeout.Token).ConfigureAwait(false);
 
         // 测试过程撞了 429 / 封禁时也要把冷却落盘，否则下一次点测试又会立刻发请求。
         if (result.TryGetValue("cooldownUntilUtc", out var until) && until is string untilText)
@@ -248,6 +379,12 @@ public sealed class JavdbPlaylistsService : IService
 
     public object Get(GetPluginUpdateStatus request)
     {
+        var actor = CurrentUser();
+        if (actor?.Policy?.IsAdministrator != true)
+        {
+            return Error("插件更新是管理员操作。");
+        }
+
         var plugin = Plugin.Instance;
         if (plugin is null)
         {
@@ -277,6 +414,12 @@ public sealed class JavdbPlaylistsService : IService
 
     public async Task<object> Post(CheckPluginUpdate request)
     {
+        var actor = CurrentUser();
+        if (actor?.Policy?.IsAdministrator != true)
+        {
+            return Error("插件更新是管理员操作。");
+        }
+
         var plugin = Plugin.Instance;
         if (plugin is null)
         {

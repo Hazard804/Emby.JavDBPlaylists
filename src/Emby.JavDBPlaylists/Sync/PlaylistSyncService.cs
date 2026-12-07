@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using Emby.JavDBPlaylists.EmbyIntegration;
 using Emby.JavDBPlaylists.Javdb;
+using Emby.JavDBPlaylists.MultiUser;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Logging;
@@ -31,7 +34,31 @@ public sealed class PlaylistSyncResult
     public TimeSpan Duration { get; init; }
 }
 
-/// <summary>整轮同步的汇总。</summary>
+/// <summary>多用户一轮同步的结果：每个用户一份报告。</summary>
+public sealed class MultiUserSyncReport
+{
+    public List<UserSyncOutcome> Users { get; } = new();
+
+    public SyncReport Combined { get; } = new();
+
+    public bool Aborted => Combined.Aborted;
+
+    public string AbortReason => Combined.AbortReason;
+}
+
+/// <summary>单个用户的同步结果。</summary>
+public sealed class UserSyncOutcome
+{
+    public string UserId { get; init; } = string.Empty;
+
+    public string UserName { get; init; } = string.Empty;
+
+    public SyncReport? Report { get; init; }
+
+    public string Error { get; init; } = string.Empty;
+
+    public bool Failed => Report is null;
+}
 public sealed class SyncReport
 {
     public bool Aborted { get; set; }
@@ -83,11 +110,172 @@ public sealed class PlaylistSyncService
         _logger = logManager.GetLogger("JavDB Playlists");
     }
 
-    public async Task<SyncReport> RunAsync(
+    /// <summary>
+    /// 可选的条目仓储：只有在它可用时才能「真正删除」旧的共享关系。
+    /// 由计划任务从宿主容器里解析后注入；解析不到时退化为写入 None。
+    /// </summary>
+    public IItemRepository? ItemRepository { get; set; }
+
+    /// <summary>兼容旧调用：整台服务器一份配置、一个归属用户。</summary>
+    public Task<SyncReport> RunAsync(
         PluginConfiguration config,
         string trigger,
         IProgress<double>? progress,
         CancellationToken cancellationToken)
+    {
+        return RunAsync(config, trigger, progress, cancellationToken, profile: null);
+    }
+
+    /// <summary>
+    /// 多用户模式：依次为每个用户跑一轮。
+    ///
+    /// 刻意串行：所有用户通常共用同一个 JavDB 账号，并发登录只会更快触发风控。
+    /// 前一个用户拿到 429 / 封禁时立刻停止，不再让后面的用户去撞墙。
+    /// </summary>
+    public async Task<MultiUserSyncReport> RunAllAsync(
+        PluginConfiguration config,
+        IReadOnlyList<UserPlaylistProfile> profiles,
+        string trigger,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken)
+    {
+        var result = new MultiUserSyncReport();
+        var enabled = profiles.Where(p => p.Enabled).ToList();
+
+        if (enabled.Count == 0)
+        {
+            result.Combined.AbortReason = "没有启用中的用户配置。";
+            return result;
+        }
+
+        // 全局校验时不强制要求账号：每个用户可以是自己的账号。
+        var globalErrors = config.Validate(requireCredentials: false);
+        if (globalErrors.Count > 0)
+        {
+            throw new JavdbConfigurationException("配置不完整：" + string.Join("；", globalErrors));
+        }
+
+        _logger.Info(
+            $"多用户同步开始：{enabled.Count} 个用户" +
+            $"（{string.Join("、", enabled.Select(p => string.IsNullOrWhiteSpace(p.UserName) ? p.UserId : p.UserName))}）。");
+
+        var index = 0;
+        foreach (var storedProfile in enabled)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var profile = storedProfile;
+
+            index++;
+            var displayName = string.IsNullOrWhiteSpace(profile.UserName) ? profile.UserId : profile.UserName;
+
+            // Emby 里改了用户名：以线上为准，否则播放列表名会一直带着旧名字。
+            var liveUser = ResolveUser(profile.UserId);
+            if (liveUser is not null &&
+                !string.Equals(profile.UserName, liveUser.Name, StringComparison.Ordinal))
+            {
+                _logger.Info($"用户「{profile.UserName}」在 Emby 里已改名为「{liveUser.Name}」，本轮按新名字生成播放列表。");
+                profile = profile.Clone();
+                profile.UserName = liveUser.Name ?? string.Empty;
+                displayName = string.IsNullOrWhiteSpace(profile.UserName) ? profile.UserId : profile.UserName;
+            }
+
+            // 用户之间的间隔：共用账号时，连续登录是最容易被风控识别的模式。
+            if (index > 1)
+            {
+                var gap = Random.Shared.Next(
+                    Math.Max(3, config.AuthRequestMinDelaySeconds),
+                    Math.Max(4, config.AuthRequestMaxDelaySeconds) + 1);
+                _logger.Info($"等待 {gap} 秒后处理下一个用户（避免连续登录触发风控）。");
+                await Task.Delay(TimeSpan.FromSeconds(gap), cancellationToken).ConfigureAwait(false);
+            }
+
+            var effective = config.ForUser(profile);
+            var errors = effective.Validate();
+            if (errors.Count > 0)
+            {
+                var message = string.Join("；", errors);
+                _logger.Warn($"用户「{displayName}」的配置不完整，跳过：{message}");
+                result.Users.Add(new UserSyncOutcome
+                {
+                    UserId = profile.UserId,
+                    UserName = displayName,
+                    Error = message
+                });
+                continue;
+            }
+
+            // 进度按「用户数」切段，每个用户内部再按自己的清单数推进。
+            var slotStart = 100d * (index - 1) / enabled.Count;
+            var slotSize = 100d / enabled.Count;
+            var slotProgress = progress is null
+                ? null
+                : new Progress<double>(value => progress.Report(slotStart + slotSize * value / 100d));
+            try
+            {
+                _logger.Info($"开始处理用户「{displayName}」的片单。");
+                var report = await RunAsync(effective, trigger, slotProgress, cancellationToken, profile)
+                    .ConfigureAwait(false);
+
+                result.Users.Add(new UserSyncOutcome
+                {
+                    UserId = profile.UserId,
+                    UserName = displayName,
+                    Report = report
+                });
+
+                result.Combined.ListsTotal += report.ListsTotal;
+                result.Combined.ListsSucceeded += report.ListsSucceeded;
+                result.Combined.ListsFailed += report.ListsFailed;
+                result.Combined.ListsSkipped += report.ListsSkipped;
+                result.Combined.CodesTotal += report.CodesTotal;
+                result.Combined.CodesMatched += report.CodesMatched;
+                result.Combined.ItemsAdded += report.ItemsAdded;
+                foreach (var detail in report.Details)
+                {
+                    result.Combined.Details.Add(detail);
+                }
+
+                if (report.Aborted)
+                {
+                    result.Combined.Aborted = true;
+                    result.Combined.AbortReason = $"用户「{displayName}」：{report.AbortReason}";
+                    _logger.Warn($"用户「{displayName}」触发了终止条件，本轮剩余用户不再执行：{report.AbortReason}");
+                    break;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"用户「{displayName}」同步失败：{ex.Message}");
+                result.Users.Add(new UserSyncOutcome
+                {
+                    UserId = profile.UserId,
+                    UserName = displayName,
+                    Error = ex.Message
+                });
+            }
+        }
+
+        progress?.Report(100);
+        _logger.Info(
+            $"多用户同步结束：{result.Users.Count(o => !o.Failed)} 个用户成功 / " +
+            $"{result.Users.Count(o => o.Failed)} 个失败，" +
+            $"清单 {result.Combined.ListsSucceeded} 成功 / {result.Combined.ListsSkipped} 跳过 / " +
+            $"{result.Combined.ListsFailed} 失败，加入 {result.Combined.ItemsAdded} 项。");
+
+        return result;
+    }
+
+    public async Task<SyncReport> RunAsync(
+        PluginConfiguration config,
+        string trigger,
+        IProgress<double>? progress,
+        CancellationToken cancellationToken,
+        UserPlaylistProfile? profile)
     {
         var validationErrors = config.Validate();
         if (validationErrors.Count > 0)
@@ -98,8 +286,19 @@ public sealed class PlaylistSyncService
         var plugin = Plugin.Instance
                      ?? throw new InvalidOperationException("插件尚未初始化，无法开始同步。");
 
-        var store = new SyncStateStore(plugin.StateDirectory, _logger);
+        var store = profile is null
+            ? new SyncStateStore(plugin.StateDirectory, _logger)
+            : new SyncStateStore(
+                Path.Combine(plugin.StateDirectory, "users"),
+                _logger,
+                $"state-{profile.UserId}.json");
         var state = store.Load();
+
+        // 冷却状态是「账号级」的：多用户模式下任何一个用户撞了 429 / 封禁，
+        // 其他用户也必须停，否则就是拿同一个账号继续撞墙。
+        var globalStore = profile is null ? store : new SyncStateStore(plugin.StateDirectory, _logger);
+        var globalState = profile is null ? state : globalStore.Load();
+        var cooldownState = profile is null ? state : globalState;
 
         var limiter = new JavdbRateLimiter(
             TimeSpan.FromSeconds(config.AuthRequestMinDelaySeconds),
@@ -107,16 +306,32 @@ public sealed class PlaylistSyncService
             TimeSpan.FromMilliseconds(config.AnonymousRequestMinDelayMs),
             TimeSpan.FromMilliseconds(config.AnonymousRequestMaxDelayMs));
 
-        if (state.CooldownUntilUtc is { } cooldownUntil && cooldownUntil > DateTimeOffset.UtcNow)
+        async Task PersistCooldownAsync()
         {
-            limiter.RestoreCooldown(cooldownUntil, state.CooldownReason);
+            var snapshot = limiter.SnapshotCooldown();
+
+            state.CooldownUntilUtc = snapshot.UntilUtc;
+            state.CooldownReason = snapshot.Reason;
+            await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+
+            if (!ReferenceEquals(globalState, state))
+            {
+                globalState.CooldownUntilUtc = snapshot.UntilUtc;
+                globalState.CooldownReason = snapshot.Reason;
+                await globalStore.SaveAsync(globalState, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        if (cooldownState.CooldownUntilUtc is { } cooldownUntil && cooldownUntil > DateTimeOffset.UtcNow)
+        {
+            limiter.RestoreCooldown(cooldownUntil, cooldownState.CooldownReason);
             _logger.Warn(
-                $"JavDB 账号仍处于冷却期（{state.CooldownReason}），本轮不发送任何请求，" +
+                $"JavDB 账号仍处于冷却期（{cooldownState.CooldownReason}），本轮不发送任何请求，" +
                 $"预计 {cooldownUntil.ToLocalTime():yyyy-MM-dd HH:mm} 恢复。");
             return new SyncReport
             {
                 Aborted = true,
-                AbortReason = $"JavDB 冷却中：{state.CooldownReason}"
+                AbortReason = $"JavDB 冷却中：{cooldownState.CooldownReason}"
             };
         }
 
@@ -176,6 +391,20 @@ public sealed class PlaylistSyncService
             _logger,
             config.PlaylistOwnerUser);
 
+        // 多用户模式：写完列表后要把「可见范围」落到 Emby 的共享关系上。
+        var ownerUser = profile is null ? null : ResolveUser(profile.UserId);
+        var visibility = profile is null
+            ? null
+            : new PlaylistVisibilityService(_libraryManager, _userManager, ItemRepository, _logger);
+
+        if (profile is not null)
+        {
+            _logger.Info(
+                $"用户「{(string.IsNullOrWhiteSpace(profile.UserName) ? profile.UserId : profile.UserName)}」" +
+                $"可见范围={profile.Visibility}，归属用户解析" +
+                (ownerUser is null ? "失败（仍会创建播放列表，但无法设置共享）" : "成功") + "。");
+        }
+
         try
         {
             progress?.Report(1);
@@ -213,14 +442,14 @@ public sealed class PlaylistSyncService
                         runState,
                         progress,
                         deadline,
-                        cancellationToken)
+                        cancellationToken,
+                        profile,
+                        ownerUser,
+                        visibility)
                     .ConfigureAwait(false);
 
                 // 合并模式内部已保存过一次状态，这里补上本轮的冷却快照（可能刚撞了 429）。
-                var mergedCooldown = limiter.SnapshotCooldown();
-                state.CooldownUntilUtc = mergedCooldown.UntilUtc;
-                state.CooldownReason = mergedCooldown.Reason;
-                await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+                await PersistCooldownAsync().ConfigureAwait(false);
 
                 return mergedReport;
             }
@@ -252,7 +481,10 @@ public sealed class PlaylistSyncService
                         config,
                         list,
                         state,
-                        cancellationToken)
+                        cancellationToken,
+                        profile,
+                        ownerUser,
+                        visibility)
                     .ConfigureAwait(false);
 
                 report.Details.Add(result);
@@ -308,10 +540,6 @@ public sealed class PlaylistSyncService
                     "请打开「详细匹配日志」看命中情况，或检查「用全库索引匹配」是否被关闭。");
             }
 
-            var cooldown = limiter.SnapshotCooldown();
-            state.CooldownUntilUtc = cooldown.UntilUtc;
-            state.CooldownReason = cooldown.Reason;
-
             runState.FinishedUtc = DateTimeOffset.UtcNow;
             runState.Status = report.Aborted
                 ? (report.ListsFailed > 0 ? "failed" : "aborted")
@@ -324,7 +552,7 @@ public sealed class PlaylistSyncService
             runState.ItemsAdded = report.ItemsAdded;
             runState.Message = report.AbortReason;
 
-            await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+            await PersistCooldownAsync().ConfigureAwait(false);
 
             progress?.Report(100);
             _logger.Info(
@@ -348,11 +576,7 @@ public sealed class PlaylistSyncService
             runState.Status = "failed";
             runState.Message = ex.Message;
 
-            var cooldown = limiter.SnapshotCooldown();
-            state.CooldownUntilUtc = cooldown.UntilUtc;
-            state.CooldownReason = cooldown.Reason;
-
-            await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+            await PersistCooldownAsync().ConfigureAwait(false);
             throw;
         }
         finally
@@ -381,13 +605,16 @@ public sealed class PlaylistSyncService
         PluginConfiguration config,
         JavdbListInfo list,
         SyncState state,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        UserPlaylistProfile? profile,
+        User? ownerUser,
+        PlaylistVisibilityService? visibility)
     {
         var stopwatch = Stopwatch.StartNew();
         state.Playlists.TryGetValue(list.Id, out var listState);
         listState ??= new PlaylistState { ListId = list.Id };
 
-        var playlistName = BuildPlaylistName(config, list);
+        var playlistName = BuildPlaylistName(config, list, profile?.UserName);
 
         try
         {
@@ -424,7 +651,15 @@ public sealed class PlaylistSyncService
                 ? SyncStateStore.ComputeFingerprint(codes)
                 : string.Empty;
 
-            var existing = writer.FindPlaylist(playlistName);
+            // 先按上轮记录的 Emby ID 找（用户改名 / 换模板时名字会变，但列表还是同一个）；
+            // 找不到再按名称找，兼容首次运行与旧状态文件。
+            var existing = writer.FindPlaylistById(listState.EmbyPlaylistId)
+                           ?? writer.FindPlaylist(playlistName);
+
+            if (existing is not null)
+            {
+                writer.EnsureName(existing, playlistName);
+            }
 
             if (config.SkipUnchangedPlaylists &&
                 completeFetch &&
@@ -525,6 +760,16 @@ public sealed class PlaylistSyncService
                     existing)
                 .ConfigureAwait(false);
 
+            // 多用户：每次写完都把可见范围重新落一遍（幂等），防止有人手工改过共享。
+            if (visibility is not null && ownerUser is not null && profile is not null)
+            {
+                visibility.Apply(
+                    writeResult.InternalId,
+                    ownerUser,
+                    profile.Visibility,
+                    profile.SharedUserIds);
+            }
+
             listState.ListId = list.Id;
             listState.ListName = list.Name;
             listState.EmbyPlaylistId = writeResult.PlaylistId;
@@ -590,7 +835,10 @@ public sealed class PlaylistSyncService
         RunState runState,
         IProgress<double>? progress,
         DateTimeOffset deadline,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        UserPlaylistProfile? profile,
+        User? ownerUser,
+        PlaylistVisibilityService? visibility)
     {
         var report = new SyncReport { ListsTotal = lists.Count };
         var allCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -746,7 +994,9 @@ public sealed class PlaylistSyncService
             return report;
         }
 
-        var playlistName = SanitizeName(config.MergedPlaylistName, "JavDB 收藏清单");
+        var playlistName = PlaylistNaming.Sanitize(
+            PlaylistNaming.AppendUserSuffix(config.MergedPlaylistName, profile?.UserName),
+            "JavDB 收藏清单");
 
         if (config.DryRun)
         {
@@ -775,9 +1025,24 @@ public sealed class PlaylistSyncService
                 _logger.Warn("合并模式：本轮有清单超出页数上限（结果不完整），降级为增量写入。");
             }
 
+            var mergedExisting = writer.FindPlaylist(playlistName);
+            if (mergedExisting is not null)
+            {
+                writer.EnsureName(mergedExisting, playlistName);
+            }
+
             var writeResult = await writer
-                .UpsertAsync(playlistName, matchedItems.Keys.ToList(), rebuild, cancellationToken)
+                .UpsertAsync(playlistName, matchedItems.Keys.ToList(), rebuild, cancellationToken, mergedExisting)
                 .ConfigureAwait(false);
+
+            if (visibility is not null && ownerUser is not null && profile is not null)
+            {
+                visibility.Apply(
+                    writeResult.InternalId,
+                    ownerUser,
+                    profile.Visibility,
+                    profile.SharedUserIds);
+            }
 
             report.ItemsAdded = writeResult.AddedCount;
 
@@ -1064,37 +1329,47 @@ public sealed class PlaylistSyncService
         };
     }
 
-    private static string BuildPlaylistName(PluginConfiguration config, JavdbListInfo list)
+    private static string BuildPlaylistName(
+        PluginConfiguration config,
+        JavdbListInfo list,
+        string? ownerUserName)
     {
-        var template = string.IsNullOrWhiteSpace(config.PlaylistNameTemplate)
-            ? "{name} [JavDB:{id}]"
-            : config.PlaylistNameTemplate;
-
-        var name = template
-            .Replace("{name}", list.Name, StringComparison.Ordinal)
-            .Replace("{id}", list.Id, StringComparison.Ordinal)
-            .Replace("{count}", list.MovieCount.ToString(), StringComparison.Ordinal);
-
-        return SanitizeName(name, $"JavDB_{list.Id}");
+        return PlaylistNaming.Build(
+            config.PlaylistNameTemplate,
+            list.Name,
+            list.Id,
+            list.MovieCount,
+            ownerUserName);
     }
 
-    /// <summary>去掉文件名非法字符并限制长度；Emby 的播放列表名最终会落到文件系统。</summary>
-    private static string SanitizeName(string rawName, string fallback)
+    /// <summary>按 GUID 或用户名解析 Emby 用户（播放列表归属 / 可见范围设置用）。</summary>
+    private User? ResolveUser(string userIdOrName)
     {
-        var name = (rawName ?? string.Empty).Trim();
-        if (name.Length == 0)
+        try
         {
-            name = fallback;
-        }
+            var raw = (userIdOrName ?? string.Empty).Trim();
+            if (raw.Length == 0)
+            {
+                return null;
+            }
 
-        var invalidChars = Path.GetInvalidFileNameChars();
-        var sanitized = new string(name.Select(ch => invalidChars.Contains(ch) ? '_' : ch).ToArray()).Trim();
-        if (sanitized.Length == 0)
+            var normalized = UserPlaylistProfile.NormalizeUserId(raw);
+            if (normalized.Length == 32)
+            {
+                var byId = _userManager.GetUserById(Guid.Parse(normalized));
+                if (byId is not null)
+                {
+                    return byId;
+                }
+            }
+
+            return _userManager.GetUserByName(raw);
+        }
+        catch (Exception ex)
         {
-            sanitized = fallback;
+            _logger.Debug($"解析用户「{userIdOrName}」失败：{ex.Message}");
+            return null;
         }
-
-        return sanitized.Length <= 180 ? sanitized : sanitized[..180];
     }
 
     /// <summary>

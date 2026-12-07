@@ -11,6 +11,10 @@ define([], function () {
         this.listSourceNames = ['Collected', 'Mine', 'Both', 'Manual'];
         this.updateModeNames = ['Incremental', 'Rebuild'];
         this.libraryListLoaded = false;
+        this.me = null;
+        this.users = [];
+        this.profilesById = {};
+        this.selectedUserId = '';
         this.collectionTypeLabels = {
             movies: '电影',
             tvshows: '剧集',
@@ -37,7 +41,11 @@ define([], function () {
         if (form) {
             form.addEventListener('submit', function (e) {
                 e.preventDefault();
-                self.saveConfig();
+                if (self.me && self.me.user && self.me.user.isAdmin) {
+                    self.saveConfig();
+                } else {
+                    self.saveProfile();
+                }
                 return false;
             });
         }
@@ -50,6 +58,24 @@ define([], function () {
         this._on('btnLibraryReload', function () {
             self.loadLibraries(self.collectLibraryIds().join(','));
         });
+
+        this._on('btnProfileReload', function () { self.loadIdentity(); });
+        this._on('btnProfileSave', function () { self.saveProfile(); });
+        this._on('btnProfileDelete', function () { self.deleteProfile(); });
+
+        var userSelect = this.$('selProfileUser');
+        if (userSelect) {
+            userSelect.addEventListener('change', function () {
+                self.selectProfileUser(userSelect.value);
+            });
+        }
+
+        var visibilitySelect = this.$('selProfileVisibility');
+        if (visibilitySelect) {
+            visibilitySelect.addEventListener('change', function () {
+                self.updateSharedUsersVisibility();
+            });
+        }
     };
 
     JavdbPlaylistsConfigController.prototype._on = function (id, handler) {
@@ -113,6 +139,9 @@ define([], function () {
 
     JavdbPlaylistsConfigController.prototype.loadConfig = function () {
         var self = this;
+        if (!self.me || !self.me.user || !self.me.user.isAdmin) {
+            return;
+        }
         Dashboard.showLoadingMsg();
 
         ApiClient.getPluginConfiguration(self.pluginId).then(function (config) {
@@ -155,6 +184,11 @@ define([], function () {
             self.setValue('txtAutoUpdateHours', config.AutoUpdateCheckHours || 6);
             self.setValue('txtUpdateRepository', config.UpdateRepository);
             self.setValue('txtUpdateApiBaseUrl', config.UpdateApiBaseUrl);
+            self.setChecked('chkMultiUser', config.EnableMultiUserPlaylists === true);
+            self.setChecked('chkSelfService', config.AllowUserSelfService !== false);
+            self.setValue('selDefaultVisibility', self.readEnum(
+                config.DefaultUserVisibility,
+                ['Private', 'Shared', 'Public']));
 
             self.loadLibraries(config.SearchLibraryIds);
             self.loadUpdateStatus();
@@ -166,6 +200,10 @@ define([], function () {
 
     JavdbPlaylistsConfigController.prototype.saveConfig = function () {
         var self = this;
+        if (!self.me || !self.me.user || !self.me.user.isAdmin) {
+            self.saveProfile();
+            return false;
+        }
         Dashboard.showLoadingMsg();
 
         ApiClient.getPluginConfiguration(self.pluginId).then(function (config) {
@@ -206,6 +244,9 @@ define([], function () {
             config.AutoUpdateCheckHours = self.getInt('txtAutoUpdateHours', 6);
             config.UpdateRepository = self.getValue('txtUpdateRepository').trim();
             config.UpdateApiBaseUrl = self.getValue('txtUpdateApiBaseUrl').trim();
+            config.EnableMultiUserPlaylists = self.isChecked('chkMultiUser');
+            config.AllowUserSelfService = self.isChecked('chkSelfService');
+            config.DefaultUserVisibility = self.getValue('selDefaultVisibility');
 
             // 媒体库列表没读到时不要覆盖，避免把已有范围清空。
             if (self.libraryListLoaded) {
@@ -329,14 +370,19 @@ define([], function () {
 
     // ── 运行状态 ────────────────────────────────────────────────────────
 
-    JavdbPlaylistsConfigController.prototype.loadStatus = function () {
+    JavdbPlaylistsConfigController.prototype.loadStatus = function (userId) {
         var self = this;
         var hint = self.$('statusHint');
         if (hint) {
             hint.textContent = '读取中…';
         }
 
-        ApiClient.getJSON(ApiClient.getUrl('JavdbPlaylists/Status')).then(function (status) {
+        var url = 'JavdbPlaylists/Status';
+        if (userId) {
+            url += '?UserId=' + encodeURIComponent(userId);
+        }
+
+        ApiClient.getJSON(ApiClient.getUrl(url)).then(function (status) {
             if (hint) {
                 hint.textContent = '';
             }
@@ -460,9 +506,16 @@ define([], function () {
 
         Dashboard.showLoadingMsg();
 
+        var payload = {};
+        if (self.selectedUserId) {
+            payload.UserId = self.selectedUserId;
+        }
+
         ApiClient.ajax({
             type: 'POST',
             url: ApiClient.getUrl('JavdbPlaylists/TestConnection'),
+            data: JSON.stringify(payload),
+            contentType: 'application/json',
             dataType: 'json'
         }).then(function (data) {
             Dashboard.hideLoadingMsg();
@@ -561,6 +614,384 @@ define([], function () {
         });
     };
 
+
+    // ── 身份 / 多用户 ──────────────────────────────────────────────────
+
+    JavdbPlaylistsConfigController.prototype.loadIdentity = function () {
+        var self = this;
+        var hint = self.$('profileEditorHint');
+        if (hint) {
+            hint.textContent = '读取中…';
+        }
+
+        Dashboard.showLoadingMsg();
+
+        ApiClient.getJSON(ApiClient.getUrl('JavdbPlaylists/Me')).then(function (me) {
+            Dashboard.hideLoadingMsg();
+            if (hint) {
+                hint.textContent = '';
+            }
+            self.applyIdentity(me);
+        }, function () {
+            Dashboard.hideLoadingMsg();
+            if (hint) {
+                hint.className = 'jp-warn';
+                hint.textContent = '读取身份失败：请确认插件已初始化并重新登录 Emby。';
+            }
+        });
+    };
+
+    JavdbPlaylistsConfigController.prototype.applyIdentity = function (me) {
+        var self = this;
+        self.me = me || {};
+
+        var user = self.me.user || {};
+        var isAdmin = !!user.isAdmin;
+
+        // 管理员区块：普通用户直接隐藏（不是靠 CSS 权限，数据也不会返回）。
+        Array.prototype.forEach.call(self.view.querySelectorAll('.jp-admin-only'), function (el) {
+            el.classList.toggle('jp-hidden', !isAdmin);
+        });
+
+        var title = self.$('profileSectionTitle');
+        if (title) {
+            title.textContent = isAdmin ? '用户片单配置' : '我的片单配置';
+        }
+
+        self.users = self.me.users || [];
+        self.profilesById = {};
+        (self.me.profiles || []).forEach(function (p) {
+            if (p && p.userId) {
+                self.profilesById[p.userId] = p;
+            }
+        });
+
+        if (isAdmin) {
+            self.renderProfileUserSelect();
+            self.renderProfileOverview();
+            self.selectProfileUser(user.id);
+            self.loadConfig();
+            self.loadUpdateStatus();
+        } else {
+            self.selectedUserId = user.id;
+            self.fillProfileEditor(self.me.profile, user);
+            self.showMyVisibility(self.me.profile);
+            self.loadStatus();
+        }
+
+        self.setProfileEditable(self.me.canEdit !== false);
+    };
+
+    /// <summary>管理员关闭自助配置后，普通用户只能看不能改。</summary>
+    JavdbPlaylistsConfigController.prototype.setProfileEditable = function (editable) {
+        var section = this.$('secProfile');
+        if (!section) {
+            return;
+        }
+
+        Array.prototype.forEach.call(
+            section.querySelectorAll('input, select, textarea, button'),
+            function (el) {
+                // 管理员按钮/刷新不在此列（它们本身就在 jp-admin-only 里，普通用户看不到）。
+                if (el.classList.contains('jp-admin-only') || el.closest('.jp-admin-only')) {
+                    return;
+                }
+                el.disabled = !editable;
+            });
+
+        var hint = this.$('profileEditorHint');
+        if (!editable && hint) {
+            hint.className = 'jp-warn';
+            hint.textContent = '管理员已关闭普通用户自助配置：当前仅可查看。';
+        }
+    };
+
+    JavdbPlaylistsConfigController.prototype.visibilityLabel = function (value) {
+        if (value === 'Public') {
+            return '所有用户可见';
+        }
+        if (value === 'Shared') {
+            return '共享给指定用户';
+        }
+        return '仅归属用户自己';
+    };
+
+    JavdbPlaylistsConfigController.prototype.renderProfileUserSelect = function () {
+        var select = this.$('selProfileUser');
+        if (!select) {
+            return;
+        }
+
+        select.innerHTML = this.users.map(function (u) {
+            var label = (u.userName || u.userId) +
+                (u.isAdmin ? '（管理员）' : '') +
+                (u.hasProfile ? '' : ' · 未配置') +
+                (u.orphan ? ' · 用户已删除' : '');
+            return '<option value="' + u.userId + '">' + this.escapeHtml(label) + '</option>';
+        }, this).join('');
+    };
+
+    JavdbPlaylistsConfigController.prototype.renderProfileOverview = function () {
+        var self = this;
+        var box = self.$('profileOverview');
+        if (!box) {
+            return;
+        }
+
+        if (!self.users.length) {
+            box.innerHTML = '<span class="jp-note">Emby 里还没有用户。</span>';
+            return;
+        }
+
+        box.innerHTML = self.users.map(function (u) {
+            return '<div class="jp-user-row" data-profile-user="' + u.userId + '" style="cursor:pointer;">' +
+                '<span class="jp-user-name">' + self.escapeHtml(u.userName || u.userId) +
+                (u.isAdmin ? '<span class="jp-note"> 管理员</span>' : '') + '</span>' +
+                '<span class="jp-note">' + (u.enabled ? '启用' : '停用') + ' · ' +
+                self.escapeHtml(self.visibilityLabel(u.visibility)) +
+                (u.hasProfile ? '' : ' · 未配置') + '</span>' +
+                '</div>';
+        }).join('');
+
+        Array.prototype.forEach.call(box.querySelectorAll('[data-profile-user]'), function (row) {
+            row.addEventListener('click', function () {
+                self.selectProfileUser(row.getAttribute('data-profile-user'));
+            });
+        });
+    };
+
+    JavdbPlaylistsConfigController.prototype.selectProfileUser = function (userId) {
+        var self = this;
+        if (!userId) {
+            return;
+        }
+
+        self.selectedUserId = userId;
+
+        var select = self.$('selProfileUser');
+        if (select && select.value !== userId) {
+            select.value = userId;
+        }
+
+        var user = null;
+        for (var i = 0; i < self.users.length; i++) {
+            if (self.users[i].userId === userId) {
+                user = self.users[i];
+                break;
+            }
+        }
+        user = user || { userId: userId, userName: userId };
+
+        self.fillProfileEditor(self.profilesById[userId], user);
+
+        var hint = self.$('profileUserHint');
+        if (hint) {
+            hint.textContent = '正在编辑：' + (user.userName || userId);
+        }
+
+        if (self.me && self.me.user && self.me.user.isAdmin) {
+            self.loadStatus(userId);
+        }
+    };
+
+    JavdbPlaylistsConfigController.prototype.fillProfileEditor = function (profile, user) {
+        var self = this;
+        var isAdmin = !!(self.me && self.me.user && self.me.user.isAdmin);
+        var defaults = {
+            enabled: true,
+            javdbUsername: '',
+            playlistNameTemplate: '',
+            visibility: (self.me && self.me.global && self.me.global.defaultVisibility) || 'Private',
+            sharedUserIds: []
+        };
+
+        profile = profile || defaults;
+
+        self.setChecked('chkProfileEnabled', profile.enabled !== false);
+        self.setValue('txtProfileUsername', profile.javdbUsername || '');
+        self.setValue('txtProfilePassword', '');
+        self.setValue('txtProfileNameTemplate', profile.playlistNameTemplate || '');
+        self.setValue('selProfileVisibility', profile.visibility || defaults.visibility);
+
+        self.renderSharedUsers(profile.sharedUserIds || [], user ? user.userId : '');
+        self.updateSharedUsersVisibility();
+
+        var saveBtn = self.$('btnProfileSave');
+        if (saveBtn) {
+            var span = saveBtn.querySelector('span');
+            if (span) {
+                span.textContent = isAdmin ? '保存该用户配置' : '保存我的配置';
+            }
+        }
+
+        var deleteBtn = self.$('btnProfileDelete');
+        if (deleteBtn) {
+            deleteBtn.classList.toggle('jp-hidden', !(isAdmin && profile && profile.userId && profile.userId === self.selectedUserId && profile.updatedUtc));
+        }
+
+        var hint = self.$('profileEditorHint');
+        if (hint) {
+            hint.className = 'jp-note';
+            hint.textContent = profile.updatedUtc
+                ? '上次保存：' + self.formatDate(profile.updatedUtc)
+                : '尚未保存过配置（保存后会按这里的设置生成播放列表）。';
+        }
+    };
+
+    JavdbPlaylistsConfigController.prototype.renderSharedUsers = function (selectedIds, excludeUserId) {
+        var self = this;
+        var box = self.$('profileSharedUserList');
+        if (!box) {
+            return;
+        }
+
+        var selected = {};
+        (selectedIds || []).forEach(function (id) {
+            selected[String(id).toLowerCase()] = true;
+        });
+
+        var others = self.users.filter(function (u) {
+            return u.userId !== excludeUserId && !u.orphan;
+        });
+
+        if (!others.length) {
+            box.innerHTML = '<span class="jp-note">没有其他用户可共享。</span>';
+            return;
+        }
+
+        box.innerHTML = others.map(function (u) {
+            var id = String(u.userId).toLowerCase();
+            return '<label><input type="checkbox" is="emby-checkbox" value="' + u.userId + '"' +
+                (selected[id] ? ' checked' : '') + ' />' +
+                '<span>' + self.escapeHtml(u.userName || u.userId) + '</span></label>';
+        }).join('');
+    };
+
+    JavdbPlaylistsConfigController.prototype.updateSharedUsersVisibility = function () {
+        var row = this.$('profileSharedUsers');
+        var select = this.$('selProfileVisibility');
+        if (!row || !select) {
+            return;
+        }
+
+        var isAdmin = !!(this.me && this.me.user && this.me.user.isAdmin);
+        row.classList.toggle('jp-hidden', !isAdmin || select.value !== 'Shared');
+    };
+
+    JavdbPlaylistsConfigController.prototype.collectSharedUserIds = function () {
+        var box = this.$('profileSharedUserList');
+        if (!box) {
+            return [];
+        }
+
+        return Array.prototype.slice.call(box.querySelectorAll('input[type="checkbox"]'))
+            .filter(function (el) { return el.checked; })
+            .map(function (el) { return el.value; });
+    };
+
+    JavdbPlaylistsConfigController.prototype.showMyVisibility = function (profile) {
+        var note = this.$('myVisibilityNote');
+        if (!note) {
+            return;
+        }
+
+        var visibility = (profile && profile.visibility) ||
+            (this.me && this.me.global && this.me.global.defaultVisibility) || 'Private';
+
+        note.classList.remove('jp-hidden');
+        note.textContent = '可见范围由管理员设置：' + this.visibilityLabel(visibility) +
+            '。你可以修改自己的 JavDB 账号、开关和名称模板。';
+    };
+
+    JavdbPlaylistsConfigController.prototype.saveProfile = function () {
+        var self = this;
+        if (!self.me || !self.me.user) {
+            return;
+        }
+
+        var isAdmin = !!self.me.user.isAdmin;
+        var targetUserId = self.selectedUserId || self.me.user.id;
+
+        var payload = {
+            UserId: targetUserId,
+            Enabled: self.isChecked('chkProfileEnabled'),
+            JavdbUsername: self.getValue('txtProfileUsername').trim(),
+            JavdbPassword: self.getValue('txtProfilePassword'),
+            PlaylistNameTemplate: self.getValue('txtProfileNameTemplate').trim()
+        };
+
+        if (isAdmin) {
+            payload.Visibility = self.getValue('selProfileVisibility');
+            payload.SharedUserIds = self.collectSharedUserIds().join(',');
+        }
+
+        var hint = self.$('profileEditorHint');
+        if (hint) {
+            hint.className = 'jp-note';
+            hint.textContent = '保存中…';
+        }
+
+        Dashboard.showLoadingMsg();
+
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JavdbPlaylists/Profile'),
+            data: JSON.stringify(payload),
+            contentType: 'application/json',
+            dataType: 'json'
+        }).then(function (data) {
+            Dashboard.hideLoadingMsg();
+            if (hint) {
+                hint.className = data && data.ok ? 'jp-ok' : 'jp-warn';
+                hint.textContent = (data && data.message) || (data && data.ok ? '已保存。' : '保存失败。');
+            }
+
+            if (data && data.ok) {
+                self.loadIdentity();
+            }
+        }, function () {
+            Dashboard.hideLoadingMsg();
+            if (hint) {
+                hint.className = 'jp-warn';
+                hint.textContent = '保存失败，请查看 Emby 日志。';
+            }
+        });
+    };
+
+    JavdbPlaylistsConfigController.prototype.deleteProfile = function () {
+        var self = this;
+        if (!self.selectedUserId) {
+            return;
+        }
+
+        if (!window.confirm('确定删除这个用户的片单配置吗？已生成的播放列表不会被删除。')) {
+            return;
+        }
+
+        Dashboard.showLoadingMsg();
+
+        ApiClient.ajax({
+            type: 'DELETE',
+            url: ApiClient.getUrl('JavdbPlaylists/Profile') + '?UserId=' + encodeURIComponent(self.selectedUserId),
+            dataType: 'json'
+        }).then(function (data) {
+            Dashboard.hideLoadingMsg();
+            var hint = self.$('profileEditorHint');
+            if (hint) {
+                hint.className = data && data.ok ? 'jp-ok' : 'jp-warn';
+                hint.textContent = (data && data.message) || '已删除。';
+            }
+            self.loadIdentity();
+        }, function () {
+            Dashboard.hideLoadingMsg();
+            var hint = self.$('profileEditorHint');
+            if (hint) {
+                hint.className = 'jp-warn';
+                hint.textContent = '删除失败，请查看 Emby 日志。';
+            }
+        });
+    };
+
     // ── 生命周期 ────────────────────────────────────────────────────────
     //
     // 这里必须返回 function init(view)，不能返回带 onResume / onPause 的构造器。
@@ -583,8 +1014,7 @@ define([], function () {
         var controller = new JavdbPlaylistsConfigController(view);
 
         view.addEventListener('viewshow', function () {
-            controller.loadConfig();
-            controller.loadStatus();
+            controller.loadIdentity();
         });
 
         view.addEventListener('viewhide', function () {
