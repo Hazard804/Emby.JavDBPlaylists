@@ -33,6 +33,7 @@ public sealed class JavdbRateLimiter
     private JavdbRequestKind _lastKind = JavdbRequestKind.Anonymous;
     private DateTimeOffset _cooldownUntil = DateTimeOffset.MinValue;
     private string _cooldownReason = string.Empty;
+    private DateTimeOffset _lastLoginSuccessUtc = DateTimeOffset.MinValue;
     private long _authenticatedRequests;
     private long _anonymousRequests;
 
@@ -202,6 +203,24 @@ public sealed class JavdbRateLimiter
         {
             _cooldownUntil = DateTimeOffset.MinValue;
             _cooldownReason = string.Empty;
+            _lastLoginSuccessUtc = DateTimeOffset.UtcNow;
+        }
+    }
+
+    /// <summary>
+    /// 最近一次「真的登录成功」的时间（UTC）。
+    ///
+    /// 调用方据此判断本轮是否拿到了源站的确认：只有它为真，才允许把持久化的冷却清掉。
+    /// 单纯「没有新冷却」不能当解除信号 —— 那也可能只是因为本轮一次请求都没发。
+    /// </summary>
+    public DateTimeOffset LastLoginSuccessUtc
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _lastLoginSuccessUtc;
+            }
         }
     }
 

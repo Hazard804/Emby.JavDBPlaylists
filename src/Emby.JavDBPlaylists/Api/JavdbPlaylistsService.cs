@@ -251,13 +251,20 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             ? Path.Combine(plugin.StateDirectory, "users")
             : plugin.StateDirectory;
         var store = new SyncStateStore(stateDirectory, PluginLog.Logger, stateFileName);
-        var state = store.Load();
+
+        // 冷却必须落到「调度任务真正读的那份」文件里：
+        // 多用户模式的同步任务读全局 state.json，只写 users/state-<uid>.json 等于没写，
+        // 测出来的 429 / 封禁对定时任务完全不可见（那一轮会继续发包，正好给封禁续期）。
+        var cooldownStores = config.EnableMultiUserPlaylists
+            ? new[] { new SyncStateStore(plugin.StateDirectory, PluginLog.Logger), store }
+            : new[] { store };
 
         // 冷却期里「点一下测试」是最容易把封禁续期的操作：这里直接拒发，一个包都不出去。
-        if (state.CooldownUntilUtc is { } cooldownUntil && cooldownUntil > DateTimeOffset.UtcNow)
+        var persisted = store.Load();
+        if (persisted.CooldownUntilUtc is { } cooldownUntil && cooldownUntil > DateTimeOffset.UtcNow)
         {
             return Error(
-                $"JavDB 仍在冷却期（{state.CooldownReason}），预计 {cooldownUntil.ToLocalTime():yyyy-MM-dd HH:mm} 恢复，" +
+                $"JavDB 仍在冷却期（{persisted.CooldownReason}），预计 {cooldownUntil.ToLocalTime():yyyy-MM-dd HH:mm} 恢复，" +
                 "本次不发送任何请求。");
         }
 
@@ -266,17 +273,70 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
 
         var result = await TestLoginAsync(effective, timeout.Token).ConfigureAwait(false);
 
-        // 测试过程撞了 429 / 封禁时也要把冷却落盘，否则下一次点测试又会立刻发请求。
-        if (result.TryGetValue("cooldownUntilUtc", out var until) && until is string untilText)
-        {
-            state.CooldownUntilUtc = DateTimeOffset.TryParse(untilText, out var parsed) ? parsed : null;
-            state.CooldownReason = result.TryGetValue("cooldownReason", out var reason)
-                ? reason as string ?? string.Empty
-                : string.Empty;
-            await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
-        }
+        await PersistTestCooldownAsync(cooldownStores, result).ConfigureAwait(false);
 
         return result;
+    }
+
+    /// <summary>
+    /// 把「测试登录」的结果落成冷却状态。
+    ///
+    /// 三种结果分别处理：
+    /// <list type="number">
+    /// <item>撞 429 / 封禁：写冷却（store 内部按「只延长不缩短」合并）；</item>
+    /// <item>凭证错误：写 60 秒短冷却 —— 否则连点两次「测试登录」就是连发两轮登录，
+    /// 而反复登录正是风控最敏感的动作；</item>
+    /// <item>成功：源站已经确认账号可用，把残留（通常已过期）的冷却清掉。</item>
+    /// </list>
+    /// </summary>
+    private static async Task PersistTestCooldownAsync(
+        IReadOnlyList<SyncStateStore> stores,
+        Dictionary<string, object?> result)
+    {
+        var ok = result.TryGetValue("ok", out var okValue) && okValue is true;
+
+        DateTimeOffset? until = null;
+        var reason = string.Empty;
+
+        if (result.TryGetValue("cooldownUntilUtc", out var untilValue) &&
+            untilValue is string untilText &&
+            DateTimeOffset.TryParse(untilText, out var parsed))
+        {
+            until = parsed;
+            reason = result.TryGetValue("cooldownReason", out var reasonValue)
+                ? reasonValue as string ?? string.Empty
+                : string.Empty;
+        }
+        else if (result.TryGetValue("blockSeconds", out var blockValue) &&
+                 blockValue is int seconds &&
+                 seconds > 0)
+        {
+            until = DateTimeOffset.UtcNow.AddSeconds(seconds);
+            reason = "登录失败，已暂停重试";
+        }
+
+        foreach (var target in stores)
+        {
+            try
+            {
+                if (ok && until is null)
+                {
+                    // 登录成功且过程里没产生冷却 = 账号确实可用，清掉残留（通常是已过期的）值。
+                    await target.ClearCooldownAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                else if (until is { } value)
+                {
+                    // 只写冷却字段：整份写回会把同步任务正在累积的清单状态盖掉。
+                    await target
+                        .UpdateCooldownAsync(value, reason, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Logger.Warn($"写入「测试登录」的冷却状态失败：{ex.Message}");
+            }
+        }
     }
 
     private static async Task<Dictionary<string, object?>> TestLoginAsync(
@@ -329,6 +389,17 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
         catch (JavdbRateLimitException ex)
         {
             return FailureWithCooldown(ex.Message, limiter, startedAt);
+        }
+        catch (JavdbAuthenticationException ex)
+        {
+            // 凭证问题：给一个 60 秒的短冷却，避免「连点两次测试 = 连发两轮登录」。
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["message"] = ex.Message,
+                ["blockSeconds"] = 60,
+                ["elapsedSeconds"] = Math.Round((DateTimeOffset.UtcNow - startedAt).TotalSeconds, 1)
+            };
         }
         catch (JavdbException ex)
         {

@@ -306,19 +306,47 @@ public sealed class PlaylistSyncService
             TimeSpan.FromMilliseconds(config.AnonymousRequestMinDelayMs),
             TimeSpan.FromMilliseconds(config.AnonymousRequestMaxDelayMs));
 
+        // 本轮开始时间：用来判断「登录成功」确实发生在本轮里，而不是上一轮留下的时间戳。
+        var runStartedUtc = DateTimeOffset.UtcNow;
+
         async Task PersistCooldownAsync()
         {
             var snapshot = limiter.SnapshotCooldown();
 
+            // 清单状态与冷却都归本任务所有，整份保存；
+            // store 内部会把冷却与磁盘合并（只延长），不会覆盖掉「测试登录」刚写的更晚冷却。
             state.CooldownUntilUtc = snapshot.UntilUtc;
             state.CooldownReason = snapshot.Reason;
             await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
 
-            if (!ReferenceEquals(globalState, state))
+            // 本轮真的登录成功过 = 源站确认账号可用：这是唯一允许清除冷却的时机。
+            // 两个条件缺一不可：
+            //   ① 本轮登录过（不是上一轮留下的时间戳）；
+            //   ② 登录之后没有再产生新的冷却 —— 否则「登录成功 → 后面某个清单撞 429」会被误清。
+            // 单靠「本轮没产生新冷却」不行：那也可能只是因为一次请求都没发。
+            var loginConfirmed = limiter.LastLoginSuccessUtc >= runStartedUtc && snapshot.UntilUtc is null;
+
+            if (ReferenceEquals(globalState, state))
             {
-                globalState.CooldownUntilUtc = snapshot.UntilUtc;
-                globalState.CooldownReason = snapshot.Reason;
-                await globalStore.SaveAsync(globalState, CancellationToken.None).ConfigureAwait(false);
+                if (loginConfirmed)
+                {
+                    await store.ClearCooldownAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
+                return;
+            }
+
+            // 多用户模式：全局 state.json 才是调度任务真正读的那份（账号级冷却），
+            // 这里只动冷却字段，绝不把本用户的 Playlists 糊进全局文件。
+            if (loginConfirmed)
+            {
+                await globalStore.ClearCooldownAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (snapshot.UntilUtc is { } until)
+            {
+                await globalStore
+                    .UpdateCooldownAsync(until, snapshot.Reason, CancellationToken.None)
+                    .ConfigureAwait(false);
             }
         }
 

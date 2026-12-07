@@ -349,6 +349,102 @@ finally
     }
 }
 
+Console.WriteLine("== 状态文件多写入者 ==");
+var conflictDir = Path.Combine(Path.GetTempPath(), "javdb-state-conflict-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(conflictDir);
+try
+{
+    // 同步任务与「测试登录」各 new 一个 store（真实代码就是这样），
+    // 锁与冷却合并必须在 store 之间生效，而不是只在单个实例内部生效。
+    var syncStore = new SyncStateStore(conflictDir, SilentLogger.Instance);
+    var uiStore = new SyncStateStore(conflictDir, SilentLogger.Instance);
+
+    var longRun = new SyncState();
+    longRun.Playlists["abc"] = new PlaylistState { ListId = "abc", ListName = "旧", LastStatus = "success" };
+    await syncStore.SaveAsync(longRun, CancellationToken.None);
+
+    // 同步任务跑到一半，管理员点了「测试登录」并撞上 429。
+    await uiStore.UpdateCooldownAsync(DateTimeOffset.UtcNow.AddMinutes(30), "接口命中 HTTP 429", CancellationToken.None);
+
+    // 同步任务几十秒后整份写回：冷却不能被它载入时的旧快照抹掉。
+    longRun.Playlists["abc"].ListName = "新";
+    longRun.Playlists["def"] = new PlaylistState { ListId = "def", ListName = "新清单" };
+    await syncStore.SaveAsync(longRun, CancellationToken.None);
+
+    var afterConflict = syncStore.Load();
+    Check(
+        "旁路写的冷却不被同步任务整份写回抹掉",
+        afterConflict.CooldownUntilUtc is { } kept && kept > DateTimeOffset.UtcNow.AddMinutes(25),
+        afterConflict.CooldownUntilUtc?.ToString("O"));
+    Check(
+        "同步任务的清单状态正常落盘",
+        afterConflict.Playlists.Count == 2 && afterConflict.Playlists["abc"].ListName == "新",
+        afterConflict.Playlists.Count.ToString());
+
+    // 旁路只改冷却：不携带自己的状态快照（这正是「测试登录」回滚同步成果的根因）。
+    await uiStore.UpdateCooldownAsync(DateTimeOffset.UtcNow.AddMinutes(60), "账号被源站封禁", CancellationToken.None);
+    var afterUi = syncStore.Load();
+    Check("旁路只改冷却、不动清单状态", afterUi.Playlists.Count == 2 && afterUi.Playlists["abc"].ListName == "新");
+    Check("冷却只延长：60 分钟的更晚值胜出", afterUi.CooldownUntilUtc is { } longer && longer > DateTimeOffset.UtcNow.AddMinutes(55));
+
+    // 更早的冷却不能把更晚的缩短。
+    await uiStore.UpdateCooldownAsync(DateTimeOffset.UtcNow.AddMinutes(1), "短冷却", CancellationToken.None);
+    var afterShort = syncStore.Load();
+    Check(
+        "更早的冷却不会覆盖更晚的",
+        afterShort.CooldownUntilUtc is { } stillLong && stillLong > DateTimeOffset.UtcNow.AddMinutes(55),
+        afterShort.CooldownUntilUtc?.ToString("O"));
+    Check("冷却原因跟随更晚的一方", afterShort.CooldownReason == "账号被源站封禁", afterShort.CooldownReason);
+
+    // 登录确认成功是唯一允许清除冷却的时机。
+    await syncStore.ClearCooldownAsync(CancellationToken.None);
+    var cleared = syncStore.Load();
+    Check("ClearCooldownAsync 清空冷却", cleared.CooldownUntilUtc is null && cleared.CooldownReason.Length == 0);
+    Check("清冷却不影响清单状态", cleared.Playlists.Count == 2);
+
+    // 已过期的冷却在写入时被丢掉，否则状态页会一直显示「冷却中」。
+    await uiStore.UpdateCooldownAsync(DateTimeOffset.UtcNow.AddMinutes(-5), "早已过期", CancellationToken.None);
+    var expired = syncStore.Load();
+    Check("过期冷却被清掉", expired.CooldownUntilUtc is null, expired.CooldownUntilUtc?.ToString("O") ?? "null");
+
+    // 并发：20 个独立 store 实例同时写冷却，最终必须是最晚的（锁不共享时必丢更新）。
+    var stamps = Enumerable.Range(0, 20).Select(i => DateTimeOffset.UtcNow.AddMinutes(2 + i)).ToList();
+    await Task.WhenAll(stamps.Select((stamp, i) => Task.Run(() =>
+        new SyncStateStore(conflictDir, SilentLogger.Instance)
+            .UpdateCooldownAsync(stamp, $"并发{i}", CancellationToken.None))));
+
+    var concurrent = syncStore.Load();
+    Check(
+        "并发写冷却最终取最晚值",
+        concurrent.CooldownUntilUtc is { } latest && latest > DateTimeOffset.UtcNow.AddMinutes(19),
+        concurrent.CooldownUntilUtc?.ToString("O"));
+}
+finally
+{
+    try
+    {
+        Directory.Delete(conflictDir, recursive: true);
+    }
+    catch
+    {
+        // ignore
+    }
+}
+
+Console.WriteLine("== 限流器：登录确认时间 ==");
+var limiterForTest = new JavdbRateLimiter(
+    TimeSpan.FromSeconds(12),
+    TimeSpan.FromSeconds(20),
+    TimeSpan.FromMilliseconds(1500),
+    TimeSpan.FromMilliseconds(3500));
+var loginTimeBefore = limiterForTest.LastLoginSuccessUtc;
+limiterForTest.EnterCooldown(TimeSpan.FromMinutes(10), "测试");
+var wasCooling = limiterForTest.IsCoolingDown;
+limiterForTest.ClearCooldown();
+Check("EnterCooldown 生效", wasCooling);
+Check("ClearCooldown 解除冷却", !limiterForTest.IsCoolingDown);
+Check("ClearCooldown 记录登录成功时间", limiterForTest.LastLoginSuccessUtc > loginTimeBefore);
+
 Console.WriteLine("== 播放列表命名 ==");
 CheckEqual(
     "模板含 {user}",
