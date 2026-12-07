@@ -41,7 +41,26 @@
 3. 重启 Emby。
 4. 控制台 → 插件 → 找到 **JavDB Playlists** → 设置。
 
-### 2.2 从源码构建
+### 2.2 一条命令更新（Windows / PowerShell 7）
+
+已经装过旧版，想直接拉最新 Release 覆盖当前目录里的 DLL：
+
+```powershell
+$p = Join-Path $PWD.Path 'Emby.JavDBPlaylists.dll'; Invoke-WebRequest 'https://github.com/Hazard804/Emby.JavDBPlaylists/releases/latest/download/Emby.JavDBPlaylists.dll' -OutFile $p; Get-Item $p | Select-Object Length, LastWriteTime, @{n='Version';e={$_.VersionInfo.FileVersion}}
+```
+
+也可以指定目录（默认就是当前目录）：
+
+```powershell
+$d = "$env:APPDATA\Emby-Server\programdata\plugins\JavDBPlaylists"
+$p = Join-Path $d 'Emby.JavDBPlaylists.dll'
+New-Item -ItemType Directory -Force -Path $d | Out-Null
+Invoke-WebRequest 'https://github.com/Hazard804/Emby.JavDBPlaylists/releases/latest/download/Emby.JavDBPlaylists.dll' -OutFile $p
+```
+
+写完必须重启 Emby：运行中的进程会占用 DLL，覆盖前请先停服务，否则会报「文件正被另一进程使用」。更新后浏览器要 `Ctrl+Shift+R` 硬刷新，页面资源带的是 Emby 版本号而不是插件版本号，普通刷新可能命中旧缓存。
+
+### 2.3 从源码构建
 
 需要 .NET 8 SDK（`net8.0`，对应 Emby 4.9+）。
 
@@ -64,7 +83,7 @@ dist/JavDBPlaylists.zip
 
 > **不要用 4.11 beta 编译后跑在 4.9 服务器上**：插件引用的 `MediaBrowser.Common` 版本高于服务器提供的版本会直接 `FileLoadException`。要跑 4.11 beta 就把这个属性改成 `4.11.0.18-beta` 重新编译。
 
-### 2.3 兼容性
+### 2.4 兼容性
 
 | Emby 版本 | 目标框架 | 状态 |
 | --- | --- | --- |
