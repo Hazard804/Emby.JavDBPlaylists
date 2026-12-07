@@ -47,6 +47,11 @@ public sealed class PlaylistVisibilityService
     {
         if (playlistInternalId <= 0)
         {
+            // 不能静默返回：调用方拿到的是「创建成功」，用户以为什么都设置好了，
+            // 实际可见范围一项都没落地（Emby 会按默认的「仅归属用户」处理）。
+            _logger.Warn(
+                "跳过可见范围设置：播放列表的内部 ID 无效。" +
+                "通常是创建后没能从 Emby 读回 InternalId —— 请在 Emby 里手工核对该播放列表的共享设置。");
             return;
         }
 
@@ -106,6 +111,14 @@ public sealed class PlaylistVisibilityService
             _logger.Warn(
                 $"调用 Emby 的{(visibility == PlaylistVisibility.Public ? "公开" : "私有")}切换失败" +
                 $"（通常是用户「{owner.Name}」未开启「允许共享个人内容」权限）：{ex.Message}");
+
+            if (visibility != PlaylistVisibility.Public && _itemRepository is null)
+            {
+                // 这条组合最难受：切换私有失败 + 又不能删 share 行 = 旧共享会一直留着。
+                _logger.Warn(
+                    "并且条目仓储不可用，本插件无法清理旧的共享关系：" +
+                    "请在 Emby 的「管理协作」里手工移除该播放列表对其他用户的共享。");
+            }
         }
 
         // ② 清掉旧的、非归属用户的共享，再写入本次期望的集合。
@@ -259,7 +272,9 @@ public sealed class PlaylistVisibilityService
         // 只有 IItemRepository 能读写原始 share 行；拿不到它就只能依赖 Emby 的 MakePrivate。
         if (_itemRepository is null)
         {
-            _logger.Debug("条目仓储不可用，跳过旧共享关系清理（依赖 Emby 的 MakePrivate）。");
+            _logger.Warn(
+                "条目仓储不可用：无法删除旧的共享关系。切回「私有」只能依赖 Emby 的 MakePrivate，" +
+                "若该列表仍被其他用户看到，请到 Emby 的「管理协作」里手工移除共享。");
             return;
         }
 

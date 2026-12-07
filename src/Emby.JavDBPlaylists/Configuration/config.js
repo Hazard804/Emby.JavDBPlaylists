@@ -423,9 +423,14 @@ define([], function () {
             parts.push('<div class="jp-ok">正在运行…</div>');
         }
 
+        // 冷却截止时间可能已经过去（state.json 里的值要等下一次运行/登录才被清掉），
+        // 这里必须自己判一次，否则页面会一直挂着一条「预计 昨天 21:00 恢复」。
         if (status.cooldown && status.cooldown.untilUtc) {
-            parts.push('<div class="jp-warn">冷却中：' + self.escapeHtml(status.cooldown.reason || '') +
-                '，预计 ' + self.formatDate(status.cooldown.untilUtc) + ' 恢复</div>');
+            var untilMs = Date.parse(status.cooldown.untilUtc);
+            if (!isNaN(untilMs) && untilMs > Date.now()) {
+                parts.push('<div class="jp-warn">冷却中：' + self.escapeHtml(status.cooldown.reason || '') +
+                    '，预计 ' + self.formatDate(status.cooldown.untilUtc) + ' 恢复</div>');
+            }
         }
 
         var run = status.lastRun;
@@ -465,8 +470,13 @@ define([], function () {
         rows.innerHTML = status.playlists.map(function (p) {
             var statusText = p.lastStatus || '-';
             var cls = statusText === 'success' ? 'jp-ok' : (statusText === 'failed' ? 'jp-warn' : '');
+            // 管理员在「多用户总览」下看到的是所有人的清单，必须标出归属，
+            // 否则两个用户收藏了同一个 JavDB 清单时会出现两行看起来一样的记录。
+            var ownerHtml = p.ownerUserName
+                ? '<br><span class="jp-note">归属：' + self.escapeHtml(p.ownerUserName) + '</span>'
+                : '';
             return '<tr>' +
-                '<td>' + self.escapeHtml(p.listName || p.listId) +
+                '<td>' + self.escapeHtml(p.listName || p.listId) + ownerHtml +
                 '<br><span class="jp-note">' + self.escapeHtml(p.listId) + '</span></td>' +
                 '<td class="' + cls + '">' + self.escapeHtml(statusText) + '</td>' +
                 '<td>' + (p.codeCount || 0) + '</td>' +

@@ -99,14 +99,9 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
                 return Error("没有权限查看其他用户的状态。");
             }
         }
-        else if (isAdmin && !config.EnableMultiUserPlaylists)
+        else if (isAdmin)
         {
-            // 旧行为：整台服务器一份状态。
-            targetUserId = null;
-        }
-        else if (isAdmin && config.EnableMultiUserPlaylists)
-        {
-            // 管理员默认看总览（下面会带 userProfiles）。
+            // 管理员默认看总览：单用户模式读全局 state.json；多用户模式聚合所有用户的清单状态。
             targetUserId = null;
         }
         else
@@ -117,24 +112,45 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
         var store = ResolveStore();
         var state = targetUserId is null
             ? new SyncStateStore(plugin.StateDirectory, PluginLog.Logger).Load()
-            : new SyncStateStore(
-                Path.Combine(plugin.StateDirectory, "users"),
-                PluginLog.Logger,
-                $"state-{targetUserId}.json").Load();
+            : LoadUserState(plugin, targetUserId);
 
-        var playlists = state.Playlists.Values
-            .OrderByDescending(p => p.LastSyncUtc ?? DateTimeOffset.MinValue)
-            .Select(p => new Dictionary<string, object?>
+        // 多用户模式下清单状态在 users/state-<uid>.json 里，全局 state.json 只放冷却。
+        // 管理员不带 UserId 打开页面时读到的是全局文件 —— 直接用它展示清单，
+        // 就会永远显示「还没有同步过任何清单」。
+        var aggregateOverview = isAdmin && config.EnableMultiUserPlaylists && targetUserId is null;
+
+        var rows = new List<(PlaylistState State, UserPlaylistProfile? Owner)>();
+        var latestRun = state.LastRun;
+
+        if (aggregateOverview)
+        {
+            foreach (var profile in store.LoadAll())
             {
-                ["listId"] = p.ListId,
-                ["listName"] = p.ListName,
-                ["embyPlaylistId"] = p.EmbyPlaylistId,
-                ["codeCount"] = p.CodeCount,
-                ["lastSyncUtc"] = p.LastSyncUtc?.ToString("O"),
-                ["lastStatus"] = p.LastStatus,
-                ["lastError"] = p.LastError,
-                ["consecutiveFailures"] = p.ConsecutiveFailures
-            })
+                var userState = LoadUserState(plugin, profile.UserId);
+
+                foreach (var entry in userState.Playlists.Values)
+                {
+                    rows.Add((entry, profile));
+                }
+
+                if (userState.LastRun is { } candidate &&
+                    (latestRun is null || candidate.StartedUtc > latestRun.StartedUtc))
+                {
+                    latestRun = candidate;
+                }
+            }
+        }
+        else
+        {
+            foreach (var entry in state.Playlists.Values)
+            {
+                rows.Add((entry, null));
+            }
+        }
+
+        var playlists = rows
+            .OrderByDescending(row => row.State.LastSyncUtc ?? DateTimeOffset.MinValue)
+            .Select(row => ProjectPlaylist(row.State, row.Owner))
             .ToList();
 
         var result = new Dictionary<string, object?>
@@ -142,28 +158,29 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             ["ok"] = true,
             ["running"] = Tasks.SyncJavdbPlaylistsTask.IsRunning,
             ["multiUser"] = config.EnableMultiUserPlaylists,
+            ["aggregate"] = aggregateOverview,
             ["targetUserId"] = targetUserId,
             ["cooldown"] = new Dictionary<string, object?>
             {
                 ["untilUtc"] = state.CooldownUntilUtc?.ToString("O"),
                 ["reason"] = state.CooldownReason
             },
-            ["lastRun"] = state.LastRun is null
+            ["lastRun"] = latestRun is null
                 ? null
                 : new Dictionary<string, object?>
                 {
-                    ["startedUtc"] = state.LastRun.StartedUtc.ToString("O"),
-                    ["finishedUtc"] = state.LastRun.FinishedUtc?.ToString("O"),
-                    ["status"] = state.LastRun.Status,
-                    ["trigger"] = state.LastRun.Trigger,
-                    ["listsTotal"] = state.LastRun.ListsTotal,
-                    ["listsSucceeded"] = state.LastRun.ListsSucceeded,
-                    ["listsFailed"] = state.LastRun.ListsFailed,
-                    ["listsSkipped"] = state.LastRun.ListsSkipped,
-                    ["codesTotal"] = state.LastRun.CodesTotal,
-                    ["codesMatched"] = state.LastRun.CodesMatched,
-                    ["itemsAdded"] = state.LastRun.ItemsAdded,
-                    ["message"] = state.LastRun.Message
+                    ["startedUtc"] = latestRun.StartedUtc.ToString("O"),
+                    ["finishedUtc"] = latestRun.FinishedUtc?.ToString("O"),
+                    ["status"] = latestRun.Status,
+                    ["trigger"] = latestRun.Trigger,
+                    ["listsTotal"] = latestRun.ListsTotal,
+                    ["listsSucceeded"] = latestRun.ListsSucceeded,
+                    ["listsFailed"] = latestRun.ListsFailed,
+                    ["listsSkipped"] = latestRun.ListsSkipped,
+                    ["codesTotal"] = latestRun.CodesTotal,
+                    ["codesMatched"] = latestRun.CodesMatched,
+                    ["itemsAdded"] = latestRun.ItemsAdded,
+                    ["message"] = latestRun.Message
                 },
             ["rateLimit"] = new Dictionary<string, object?>
             {
@@ -173,9 +190,11 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
                 ["anonymousMaxMs"] = config.AnonymousRequestMaxDelayMs
             },
             ["playlists"] = playlists,
-            ["stateFilePath"] = targetUserId is null
-                ? Path.Combine(plugin.StateDirectory, "state.json")
-                : Path.Combine(plugin.StateDirectory, "users", $"state-{targetUserId}.json")
+            ["stateFilePath"] = aggregateOverview
+                ? Path.Combine(plugin.StateDirectory, "users")
+                : targetUserId is null
+                    ? Path.Combine(plugin.StateDirectory, "state.json")
+                    : Path.Combine(plugin.StateDirectory, "users", $"state-{targetUserId}.json")
         };
 
         if (isAdmin && config.EnableMultiUserPlaylists)
@@ -445,6 +464,42 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             ["ok"] = false,
             ["message"] = message
         };
+
+    // ── 状态聚合 ──────────────────────────────────────────────────────────
+
+    /// <summary>读某个用户的同步状态（多用户模式下清单状态都在这份文件里）。</summary>
+    private static SyncState LoadUserState(Plugin plugin, string userId) =>
+        new SyncStateStore(
+            Path.Combine(plugin.StateDirectory, "users"),
+            PluginLog.Logger,
+            $"state-{userId}.json").Load();
+
+    /// <summary>
+    /// 把一条清单状态投影成返回体。
+    /// <paramref name="owner"/> 非空时附带归属信息（管理员总览视图用）。
+    /// </summary>
+    private static Dictionary<string, object?> ProjectPlaylist(PlaylistState entry, UserPlaylistProfile? owner)
+    {
+        var dto = new Dictionary<string, object?>
+        {
+            ["listId"] = entry.ListId,
+            ["listName"] = entry.ListName,
+            ["embyPlaylistId"] = entry.EmbyPlaylistId,
+            ["codeCount"] = entry.CodeCount,
+            ["lastSyncUtc"] = entry.LastSyncUtc?.ToString("O"),
+            ["lastStatus"] = entry.LastStatus,
+            ["lastError"] = entry.LastError,
+            ["consecutiveFailures"] = entry.ConsecutiveFailures
+        };
+
+        if (owner is not null)
+        {
+            dto["ownerUserId"] = owner.UserId;
+            dto["ownerUserName"] = string.IsNullOrWhiteSpace(owner.UserName) ? owner.UserId : owner.UserName;
+        }
+
+        return dto;
+    }
 
     // ── 自动更新 ──────────────────────────────────────────────────────────
 
