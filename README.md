@@ -60,7 +60,12 @@ New-Item -ItemType Directory -Force -Path $d | Out-Null
 Invoke-WebRequest 'https://github.com/Hazard804/Emby.JavDBPlaylists/releases/latest/download/Emby.JavDBPlaylists.dll' -OutFile $p
 ```
 
-写完必须重启 Emby：运行中的进程会占用 DLL，覆盖前请先停服务，否则会报「文件正被另一进程使用」。更新后浏览器要 `Ctrl+Shift+R` 硬刷新，页面资源带的是 Emby 版本号而不是插件版本号，普通刷新可能命中旧缓存。
+写完必须重启 Emby：运行中的进程会占用 DLL，覆盖前请先停服务，否则会报「文件正被另一进程使用」。
+
+**缓存**：v1.5.0 起控制器地址带版本号（`configurationpage?name=JavdbPlaylistsjs&v=x.y.z`），
+后续升级普通刷新即可生效；从 1.4.0 及更早版本升上来，需要一次 `Ctrl+Shift+R`——
+旧页面里存的还是不带版本号的地址。**已经打开着的 Emby 标签页一定要刷新或关掉重开**：
+Emby 的 AMD 加载器会在标签页存活期间缓存已加载的模块，不刷新就等于还在跑旧代码。
 
 ### 2.3 从源码构建
 
@@ -243,7 +248,7 @@ JavDB App API                         Emby 进程内
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 点开插件没有任何反应，控制台报 `viewController.onBeginResume is not a function` | 控制器自己实现了 `onResume`/`onPause`，Emby 因此不再用 BaseView 包装它，而 `onBeginResume` 只有 BaseView 才有 | 升到 v1.4.0+（控制器改为返回 `function init(view)`，交给 Emby 包装）。改完记得 `Ctrl+Shift+R` 硬刷新 |
+| 点开插件没有任何反应，控制台报 `viewController.onBeginResume is not a function` | ① 跑的是 1.3.0 及更早的控制器（自己实现了 `onResume`/`onPause`，Emby 因此不再用 BaseView 包装，而 `onBeginResume` 只有 BaseView 才有）；② 标签页没刷新，Emby 的 AMD 加载器仍在用已缓存的旧模块 | 升到 v1.5.0+，**关掉所有 Emby 标签页重开**（或 `Ctrl+Shift+R`）。判断依据：DevTools → Network → 打开 `configurationpage?name=JavdbPlaylistsjs`，响应里应出现 `return function init(view)` |
 | 页面能打开但控件不显示 | 浏览器缓存了旧的 `configurationpage` 响应 | `Ctrl+Shift+R`；页面 URL 带的是 Emby 版本号，换插件版本不会自动失效 |
 | 左侧（控制台侧栏）没有入口 | 页面没声明 `EnableInMainMenu` / `MenuSection` | v1.4.0+ 已声明：控制台 → 左侧「Emby Server」区域 → **JavDB 片单** |
 | `JavDB 账号被源站封禁` | 请求太快或历史行为被判定异常 | 等冷却结束（默认 60 分钟），确认间隔没被调小 |
