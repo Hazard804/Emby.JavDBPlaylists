@@ -150,24 +150,18 @@ public sealed class PlaylistSyncService
 
         var matcher = new EmbyMediaMatcher(_libraryManager, _logger, config.VerboseMatchingLog, scope);
 
-        // 全库索引：一次拉全库建键表，之后每个番号 O(1) 查表。
-        // 失败不致命 —— 回退到逐个 SearchTerm 搜索（结果仍按标题边界校验）。
-        EmbyLibraryIndex? libraryIndex = null;
-        if (config.UseLibraryIndex)
-        {
-            try
-            {
-                libraryIndex = EmbyLibraryIndex.Build(_libraryManager, _logger, scope, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.Warn($"构建 Emby 库索引失败，回退到逐条搜索匹配：{ex.Message}");
-            }
-        }
+        // 全库索引：懒构建 —— 第一次真正需要匹配番号时才扫库。
+        // 一轮里所有清单都被指纹判定为「未变化」时，一次扫描都不做。
+        // 构建失败不致命 —— 回退到逐个 SearchTerm 搜索（结果仍按标题边界校验）。
+        var indexProvider = new LibraryIndexProvider(
+            _libraryManager,
+            _logger,
+            scope,
+            config.UseLibraryIndex,
+            config.IndexPageSize);
+
+        _logger.Info(
+            $"同步启动内存基线：进程占用 {MemoryTrim.WorkingSetMb()} MB，托管堆 {MemoryTrim.ManagedHeapMb()} MB。");
 
         var writer = new EmbyPlaylistWriter(
             _libraryManager,
@@ -205,7 +199,7 @@ public sealed class PlaylistSyncService
                         client,
                         writer,
                         matcher,
-                        libraryIndex,
+                        indexProvider,
                         config,
                         lists,
                         state,
@@ -248,7 +242,7 @@ public sealed class PlaylistSyncService
                         client,
                         writer,
                         matcher,
-                        libraryIndex,
+                        indexProvider,
                         config,
                         list,
                         state,
@@ -355,6 +349,18 @@ public sealed class PlaylistSyncService
             await store.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
+        finally
+        {
+            // 索引（以及扫描期间的临时对象）到这里一定不再需要：
+            // 显式丢掉引用再压缩一次 LOH，否则 Emby 进程的内存会一直停在峰值上。
+            var indexBuilt = indexProvider.Built;
+            indexProvider.Release();
+
+            if (indexBuilt)
+            {
+                MemoryTrim.Collect(_logger, "本轮同步结束");
+            }
+        }
     }
 
     // ── 单清单 ────────────────────────────────────────────────────────────
@@ -363,7 +369,7 @@ public sealed class PlaylistSyncService
         JavdbApiClient client,
         EmbyPlaylistWriter writer,
         EmbyMediaMatcher matcher,
-        EmbyLibraryIndex? libraryIndex,
+        LibraryIndexProvider indexProvider,
         PluginConfiguration config,
         JavdbListInfo list,
         SyncState state,
@@ -443,7 +449,7 @@ public sealed class PlaylistSyncService
 
             var (perListMatched, perListMissing) = await MatchCodesAsync(
                     matcher,
-                    libraryIndex,
+                    indexProvider,
                     codes,
                     config,
                     cancellationToken)
@@ -568,7 +574,7 @@ public sealed class PlaylistSyncService
         JavdbApiClient client,
         EmbyPlaylistWriter writer,
         EmbyMediaMatcher matcher,
-        EmbyLibraryIndex? libraryIndex,
+        LibraryIndexProvider indexProvider,
         PluginConfiguration config,
         List<JavdbListInfo> lists,
         SyncState state,
@@ -701,7 +707,7 @@ public sealed class PlaylistSyncService
 
         var (mergedMatched, mergedMissing) = await MatchCodesAsync(
                 matcher,
-                libraryIndex,
+                indexProvider,
                 allCodes.ToList(),
                 config,
                 cancellationToken)
@@ -909,7 +915,7 @@ public sealed class PlaylistSyncService
     /// </summary>
     private static async Task<(Dictionary<long, MediaMatch> Matched, List<string> Missing)> MatchCodesAsync(
         EmbyMediaMatcher matcher,
-        EmbyLibraryIndex? libraryIndex,
+        LibraryIndexProvider indexProvider,
         IReadOnlyList<string> codes,
         PluginConfiguration config,
         CancellationToken cancellationToken)
@@ -921,6 +927,9 @@ public sealed class PlaylistSyncService
         {
             return (matched, missing);
         }
+
+        // 懒构建：第一个需要匹配的清单才会真的扫库。
+        var libraryIndex = indexProvider.Get(cancellationToken);
 
         // ── 索引模式：O(1) 查表，串行即可 ──
         if (libraryIndex is not null)
@@ -938,7 +947,10 @@ public sealed class PlaylistSyncService
 
                 foreach (var match in matches)
                 {
-                    matched.TryAdd(match.InternalId, match);
+                    // 索引只带 InternalId（不持有 BaseItem），这里换成统一的 MediaMatch。
+                    matched.TryAdd(
+                        match.InternalId,
+                        new MediaMatch(match.InternalId, string.Empty, match.Score, match.MatchedField));
                 }
             }
 

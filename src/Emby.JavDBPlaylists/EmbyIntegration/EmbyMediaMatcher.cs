@@ -5,24 +5,42 @@ using MediaBrowser.Model.Logging;
 
 namespace Emby.JavDBPlaylists.EmbyIntegration;
 
-/// <summary>一个被匹配到的 Emby 媒体项。</summary>
+/// <summary>
+/// 一个被匹配到的 Emby 媒体项。
+///
+/// 索引模式（<see cref="EmbyLibraryIndex"/>）只返回 InternalId，不带 <see cref="BaseItem"/> ——
+/// 否则 27 万个媒体对象会被索引一直引用着，GC 回收不掉（真实踩过：内存涨上去就不下来）。
+/// <see cref="Item"/> 因此是可空的：搜索回退路径会有值，索引路径为 <c>null</c>。
+/// </summary>
 public sealed class MediaMatch
 {
     public MediaMatch(BaseItem item, int score, string matchedField)
+        : this(item.InternalId, item.Name ?? string.Empty, score, matchedField, item)
     {
-        Item = item;
-        Score = score;
-        MatchedField = matchedField;
     }
 
-    public BaseItem Item { get; }
+    public MediaMatch(long internalId, string name, int score, string matchedField, BaseItem? item = null)
+    {
+        InternalId = internalId;
+        Name = name ?? string.Empty;
+        Score = score;
+        MatchedField = matchedField;
+        Item = item;
+    }
+
+    /// <summary>Emby 内部 ID，播放列表写入只需要它。</summary>
+    public long InternalId { get; }
+
+    /// <summary>媒体名（排序 / 日志用）。索引模式下为空串。</summary>
+    public string Name { get; }
 
     public int Score { get; }
 
     /// <summary>命中的字段（Name / OriginalTitle / Path），用于排查误匹配。</summary>
     public string MatchedField { get; }
 
-    public long InternalId => Item.InternalId;
+    /// <summary>命中的媒体对象；索引模式下为 <c>null</c>（故意不持有引用）。</summary>
+    public BaseItem? Item { get; }
 }
 
 /// <summary>
@@ -122,7 +140,7 @@ public sealed class EmbyMediaMatcher
 
         var ordered = matches.Values
             .OrderByDescending(m => m.Score)
-            .ThenBy(m => m.Item.SortName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         if (includeMultipleVersions)

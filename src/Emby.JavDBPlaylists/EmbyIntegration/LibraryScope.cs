@@ -57,10 +57,19 @@ public sealed class LibraryScope
 
     private readonly long[] _internalIds;
 
+    /// <summary>每个库的 Locations 预先规范化好：索引要为 27 万项逐个比较路径，每次重算太浪费。</summary>
+    private readonly string[][] _folderPrefixes;
+
     private LibraryScope(IReadOnlyList<LibraryFolderSelection> folders)
     {
         Folders = folders;
         _internalIds = folders.Select(f => f.InternalId).Where(id => id > 0).Distinct().ToArray();
+        _folderPrefixes = folders
+            .Select(f => (f.Locations ?? Array.Empty<string>())
+                .Select(LibraryPathMatcher.NormalizeLocation)
+                .Where(prefix => prefix.Length > 0)
+                .ToArray())
+            .ToArray();
     }
 
     public IReadOnlyList<LibraryFolderSelection> Folders { get; }
@@ -97,7 +106,40 @@ public sealed class LibraryScope
             return true;
         }
 
-        return Folders.Any(folder => LibraryPathMatcher.IsUnderAny(itemPath, folder.Locations));
+        return IndexOfFolder(itemPath) >= 0;
+    }
+
+    /// <summary>
+    /// 媒体项属于第几个所选库；-1 = 不属于任何所选库（或未限制范围时恒为 -1）。
+    ///
+    /// 批量扫描时用它同时完成「范围过滤」和「按库计数」，一次路径规范化只算一次。
+    /// </summary>
+    public int IndexOfFolder(string? itemPath)
+    {
+        if (!IsRestricted || _folderPrefixes.Length == 0)
+        {
+            return -1;
+        }
+
+        var normalized = LibraryPathMatcher.NormalizeItemPath(itemPath);
+        if (normalized.Length == 0)
+        {
+            return -1;
+        }
+
+        for (var i = 0; i < _folderPrefixes.Length; i++)
+        {
+            var prefixes = _folderPrefixes[i];
+            for (var j = 0; j < prefixes.Length; j++)
+            {
+                if (LibraryPathMatcher.IsUnderNormalized(normalized, prefixes[j]))
+                {
+                    return i;
+                }
+            }
+        }
+
+        return -1;
     }
 
     /// <summary>

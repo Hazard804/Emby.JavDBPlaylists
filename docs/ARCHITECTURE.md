@@ -166,10 +166,11 @@ ILibraryManager.DeleteItems(new[] { playlistInternalId });
 
 | | 全库索引（默认） | 逐条 SearchTerm |
 | --- | --- | --- |
-| 查询次数 | 1 次全库 | 每个番号 1-4 次 |
+| 查询次数 | 1 轮分页扫描（不论勾几个库） | 每个番号 1-4 次 |
 | 受分词影响 | 否 | 是（259LUXU-1234 容易被拆散） |
-| 内存 | 30-50MB / 10 万项 | 无 |
-| 构建时间 | 1-3 秒 / 10 万项 | 无 |
+| 常驻内存 | 约 25-30MB / 10 万项（只存番号键 → InternalId） | 无 |
+| 扫描峰值 | 一页的量级（默认 2 万项/页） | 无 |
+| 构建时间 | 3-6 秒 / 10 万项 | 无 |
 | 失败降级 | 自动回退到搜索 | — |
 
 索引不可用时（例如库查询抛异常）自动回退，不会中断同步。
@@ -378,19 +379,32 @@ Emby 的 `SearchTerm` 走全文检索分词：`259LUXU-1234` 会被拆成多段�
 ### 8.2 全库索引
 
 ```
-ILibraryManager.GetItemList({ IncludeItemTypes: ["Movie","Video"], Recursive: true,
-                              TopParentIds: [选中的库] })   ← 未限定范围时不带这一项
-        │
+分页：ILibraryManager.GetItemsResult({ IncludeItemTypes: ["Movie","Video"], Recursive: true,
+                                        TopParentIds: [选中的库的并集],   ← 未限定范围时不带
+                                        Limit: 20000, StartIndex: n })
+        │  第一页顺带取 TotalRecordCount（只取一次，避免每页 COUNT 拖慢）
         ├─ 每项取 Name / OriginalTitle / Path 文件名
         ├─ 正则扫描出所有番号片段（一个标题可含多个，如合集）
         ├─ 解析成 PrimaryKey / FullKey
-        └─ exact[key] → [BaseItem]
+        └─ exact[key] → InternalId（单值走 Dictionary<string,long>，多版本走 Dictionary<string,long[]>）
 ```
 
 搜索范围（可选）：配置里勾选的媒体库 → `LibraryScope.Resolve` 用
-`GetVirtualFolders()` + `GetItemById(Guid)` 解析成库文件夹的 InternalId，
-查询时作为 `TopParentIds` 传入。限定范围时按库逐个查询，顺便报出每个库扫了多少项；
-未限定时一次全库查询。
+`GetVirtualFolders()` + `GetItemById(Guid)` 解析成库文件夹的 InternalId。
+
+关键：**把所有库 ID 的并集一次性传给 `TopParentIds`，只查一遍**。
+v1.5.1 及更早是「每个库查一次」，7 个库就是 7 次全库扫描（真实日志：274552 项 × 7 = 95 秒）；
+而且某些改版 Emby 根本不认 `TopParentIds`，7 次查询每次都返回整个库，等于白扫 6 遍。
+
+首屏回填后会判断 `TopParentIds` 是否真的收紧了范围：
+
+- 整屏都在所选库路径下 → 已收紧，不再做路径比较（省 27 万次比较）；
+- 部分在路径下 → 没收紧，改成按库路径过滤（`LibraryScope.IndexOfFolder`，库路径预规范化）；
+- 整屏都不在路径下 → 库的 `Locations` 与实际文件路径对不上（UNC / 换盘符），
+  宁可不过滤（结果是超集，不会漏番号）并告警。
+
+限定范围却一项都没扫到（库 ID 解析错）会退回「全库扫描 + 路径过滤」并告警，
+绝不静默返回空索引 —— 那会让所有番号都匹配不到。
 
 配置了库但一个都解析不出来时**直接抛异常**，不静默退回全库 ——
 否则用户以为在省成本，实际每轮都在扫全库。
@@ -401,9 +415,21 @@ ILibraryManager.GetItemList({ IncludeItemTypes: ["Movie","Video"], Recursive: tr
 - 不产生 N 次库查询（10 万个番号也不会打爆 Emby）；
 - 索引构建失败自动回退到 SearchTerm 搜索（可配置关闭索引）。
 
-代价：每轮同步开始时多一次遍历（10 万项约 1-3 秒）和约 30-50MB 内存。
-索引里存的是 `BaseItem` 引用，不是拷贝。
-限定搜索范围后这两项都按库的实际规模线性下降 —— 只勾一个 2 万项的库，代价约为全库的五分之一。
+代价（v1.6.0 起）：
+
+- **时间**：一次分页扫描，10 万项约 3-6 秒；只在「本轮真有清单要匹配」时才建（懒构建），
+  所有清单都被指纹跳过时一次扫库都不做。
+- **常驻内存**：约 25-30MB / 10 万项。索引只存 `番号键 → InternalId`，
+  **不再持有 `BaseItem` 引用** —— 旧实现把 27 万个媒体对象挂在索引里，GC 一个都回收不掉，
+  这就是「内存涨上去不自动释放」的根因。
+- **扫描峰值**：一页的量级（`IndexPageSize`，默认 2 万项）。旧实现一次 `GetItemList`
+  会把整库媒体对象全部实例化，27 万项峰值数百 MB。
+- **收尾**：索引建完、整轮结束后各做一次「压缩 LOH」的 GC（`MemoryTrim.Collect`），
+  把大对象页还给系统，日志里能看到「托管堆 x MB → y MB」。
+
+限定搜索范围后时间与常驻内存都按库的实际规模下降。
+分页依赖「同一查询多次执行结果稳定」；若某版本做不到（去重后数量明显少于总数），
+自动退回一次性全量扫描并告警 —— 宁可多占内存也不能漏番号。
 
 ### 8.3 归一化
 

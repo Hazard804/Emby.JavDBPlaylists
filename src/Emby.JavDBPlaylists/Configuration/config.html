@@ -336,6 +336,15 @@
                     </button>
                     <span id="libraryScopeHint" class="jp-note"></span>
                 </div>
+
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="txtIndexPageSize">索引分页大小</label>
+                    <input id="txtIndexPageSize" type="number" min="0" max="200000" is="emby-input" />
+                    <div class="fieldDescription">
+                        每页从 Emby 拉多少项来建索引，默认 20000。分页把内存峰值压到一页的量级；
+                        0 = 一次性全量查询（只在分页异常时用，峰值内存最高）。
+                    </div>
+                </div>
             </div>
 
             <div class="jp-section">

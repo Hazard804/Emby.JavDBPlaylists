@@ -51,6 +51,23 @@ public static class LibraryPathMatcher
         return false;
     }
 
+    /// <summary>
+    /// 批量比较时用这个把「库路径」先规范化好，避免每项媒体都重新算一遍
+    /// （27 万项 × 7 个库 × 字符串分配的垃圾量很可观）。
+    /// </summary>
+    public static string NormalizeLocation(string? location) =>
+        string.IsNullOrWhiteSpace(location) ? string.Empty : Normalize(location);
+
+    /// <summary>媒体路径的规范化形式；空/无效返回空串。</summary>
+    public static string NormalizeItemPath(string? itemPath) =>
+        string.IsNullOrWhiteSpace(itemPath) ? string.Empty : Normalize(itemPath);
+
+    /// <summary>两个已规范化的前缀是否构成「目录内」关系。</summary>
+    public static bool IsUnderNormalized(string normalizedItem, string normalizedLocation) =>
+        normalizedItem.Length > 0 &&
+        normalizedLocation.Length > 0 &&
+        normalizedItem.StartsWith(normalizedLocation, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>统一分隔符并补上结尾斜杠，这样 <c>StartsWith</c> 就等价于按目录边界比较。</summary>
     private static string Normalize(string path)
     {

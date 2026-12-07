@@ -143,6 +143,13 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public string SearchLibraryIds { get; set; } = string.Empty;
 
+    /// <summary>
+    /// 建索引时每页从 Emby 拉多少项。
+    /// 分页是为了压住内存峰值：27 万项的库一次性读出来会瞬时分配数百 MB 的媒体对象，
+    /// 而分页后同时活着的只有一页。设为 0 = 一次性全量查询（旧行为，峰值最高）。
+    /// </summary>
+    public int IndexPageSize { get; set; } = 20_000;
+
     /// <summary>Emby 库搜索并发数（仅索引构建失败、回退搜索时生效）。</summary>
     public int EmbySearchConcurrency { get; set; } = 4;
 
@@ -209,6 +216,12 @@ public class PluginConfiguration : BasePluginConfiguration
         if (EmbySearchConcurrency < 1 || EmbySearchConcurrency > 16)
         {
             errors.Add("Emby 搜索并发必须在 1-16 之间。");
+        }
+
+        // 0 是「不分页」的显式写法，允许；其余必须在合理区间，否则一次查询就能把内存打满。
+        if (IndexPageSize != 0 && (IndexPageSize < 500 || IndexPageSize > 200_000))
+        {
+            errors.Add("索引分页大小必须是 0（不分页）或 500-200000 之间。");
         }
 
         if (MaxRunMinutes < 5 || MaxRunMinutes > 1440)

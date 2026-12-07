@@ -156,6 +156,16 @@ Check("不相干盘符不命中", !LibraryPathMatcher.IsUnderAny(@"Z:\其他\ABC
 Check("空路径不命中", !LibraryPathMatcher.IsUnderAny(null, locations));
 Check("库路径带尾斜杠也命中", LibraryPathMatcher.IsUnderAny(@"X:\OMAV\movie.mkv", new[] { @"X:\OMAV\" }));
 
+// 批量比较路径（索引扫描 27 万项时用）：先规范化库路径，再逐项比较，结果必须与逐次比较一致。
+var normalizedLib = LibraryPathMatcher.NormalizeLocation(@"T:\115\影视\电影\");
+Check("规范化库路径带尾斜杠", normalizedLib == "T:/115/影视/电影/", normalizedLib);
+var normalizedItem = LibraryPathMatcher.NormalizeItemPath(@"T:\115\影视\电影\ABC-123\abc.mp4");
+Check("规范化媒体路径", normalizedItem == "T:/115/影视/电影/ABC-123/abc.mp4/", normalizedItem);
+Check("批量比较命中", LibraryPathMatcher.IsUnderNormalized(normalizedItem, normalizedLib));
+Check("批量比较目录边界", !LibraryPathMatcher.IsUnderNormalized(
+    LibraryPathMatcher.NormalizeItemPath(@"T:\115\影视\电影2\abc.mp4"), normalizedLib));
+Check("空库路径不命中", !LibraryPathMatcher.IsUnderNormalized(normalizedItem, string.Empty));
+
 var badScopeConfig = new PluginConfiguration
 {
     JavdbUsername = "u",
@@ -213,6 +223,15 @@ var badUrl = new PluginConfiguration
     JavdbBaseUrl = "not-a-url"
 };
 Check("非法地址报错", badUrl.Validate().Any(e => e.Contains("API 地址")));
+
+var pageOff = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", IndexPageSize = 0 };
+Check("分页关闭（0）合法", pageOff.Validate().Count == 0, string.Join("；", pageOff.Validate()));
+
+var pageTooSmall = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", IndexPageSize = 100 };
+Check("分页过小报错", pageTooSmall.Validate().Any(e => e.Contains("分页大小")), string.Join("；", pageTooSmall.Validate()));
+
+var pageBig = new PluginConfiguration { JavdbUsername = "u", JavdbPassword = "p", IndexPageSize = 200000 };
+Check("分页上限合法", pageBig.Validate().Count == 0, string.Join("；", pageBig.Validate()));
 
 Console.WriteLine("== 指纹 ==");
 var f1 = SyncStateStore.ComputeFingerprint(new[] { "ABC-123", "SSIS-001", "abc-123" });

@@ -140,6 +140,7 @@ define([], function () {
             self.setValue('txtMergedPlaylistName', config.MergedPlaylistName);
             self.setValue('txtPlaylistOwner', config.PlaylistOwnerUser);
             self.setValue('txtEmbyConcurrency', config.EmbySearchConcurrency);
+            self.setValue('txtIndexPageSize', config.IndexPageSize === 0 ? 0 : (config.IndexPageSize || 20000));
             self.setChecked('chkUseLibraryIndex', config.UseLibraryIndex !== false);
             self.setChecked('chkMultipleVersions', config.MatchMultipleVersions);
             self.setChecked('chkSkipUnchanged', config.SkipUnchangedPlaylists);
@@ -183,6 +184,7 @@ define([], function () {
             config.MergedPlaylistName = self.getValue('txtMergedPlaylistName').trim();
             config.PlaylistOwnerUser = self.getValue('txtPlaylistOwner').trim();
             config.EmbySearchConcurrency = self.getInt('txtEmbyConcurrency', 4);
+            config.IndexPageSize = self.getInt('txtIndexPageSize', 20000);
             config.UseLibraryIndex = self.isChecked('chkUseLibraryIndex');
             config.MatchMultipleVersions = self.isChecked('chkMultipleVersions');
             config.SkipUnchangedPlaylists = self.isChecked('chkSkipUnchanged');
