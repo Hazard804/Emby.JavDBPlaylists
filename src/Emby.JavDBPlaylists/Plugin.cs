@@ -24,6 +24,9 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <summary>配置页资源名（与 csproj 的 EmbeddedResource 逻辑名一致）。</summary>
     public const string ConfigPageResource = "Emby.JavDBPlaylists.Configuration.config.html";
 
+    /// <summary>配置页控制器资源名。页面 HTML 通过 <c>data-controller="__plugin/JavdbPlaylistsjs"</c> 引用它。</summary>
+    public const string ConfigScriptResource = "Emby.JavDBPlaylists.Configuration.config.js";
+
     public static Plugin? Instance { get; private set; }
 
     /// <summary>
@@ -57,12 +60,23 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     public IEnumerable<PluginPageInfo> GetPages()
     {
+        // 顺序很重要：Emby 的「插件」列表按 PluginId 取第一个配置页作为卡片入口，
+        // 所以 HTML 页必须排在控制器 JS 页之前。
+        //
+        // 两个页面都必须 EnableInMainMenu = false：该标记为 true 的页面会被
+        // /web/configurationpages?EnableInUserMenu=false 过滤掉，插件卡片就会指向 JS 页（打开一片空白）。
         return new[]
         {
             new PluginPageInfo
             {
                 Name = "JavdbPlaylists",
                 EmbeddedResourcePath = ConfigPageResource,
+                EnableInMainMenu = false
+            },
+            new PluginPageInfo
+            {
+                Name = "JavdbPlaylistsjs",
+                EmbeddedResourcePath = ConfigScriptResource,
                 EnableInMainMenu = false
             }
         };
