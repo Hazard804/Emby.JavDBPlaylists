@@ -90,7 +90,40 @@ dist/JavDBPlaylists.zip
 
 > **不要用 4.11 beta 编译后跑在 4.9 服务器上**：插件引用的 `MediaBrowser.Common` 版本高于服务器提供的版本会直接 `FileLoadException`。要跑 4.11 beta 就把这个属性改成 `4.11.0.18-beta` 重新编译。
 
-### 2.4 兼容性
+### 2.4 自动更新（v1.7.0 起）
+
+插件会自己查 GitHub Release，有新版本就下载并替换 dll，不用再手动跑 curl。
+
+流程：
+
+```
+每 6 小时（计划任务「JavDB 片单插件更新」）
+      │
+      ├─ GET api.github.com/repos/Hazard804/Emby.JavDBPlaylists/releases/latest
+      ├─ tag 比当前版本新？
+      │    否 → 记一条「已是最新」就结束
+      │    是 → 下载资产里的 Emby.JavDBPlaylists.dll
+      │         （有 digest 就校验 SHA256，再看 PE 头和大小）
+      ├─ 换文件：新文件先落 .new → 原名改 .old → .new 换正位
+      └─ 空闲（没人播放、同步任务没在跑）且允许 → IApplicationHost.Restart()
+            否则只留下「需重启」标记，等你自己重启
+```
+
+几个必须知道的事实：
+
+| 问题 | 事实 |
+| --- | --- |
+| 换完立刻生效吗 | **不会**。运行中的进程用的是已加载的旧映像，必须重启 Emby 才加载新 dll |
+| 为什么能换正在用的 dll | Windows 上**已加载的 dll 不能删，但可以改名**（实测）。所以是「改名 + 换位」，`.old` 要等重启后才能删 |
+| 会打断播放吗 | 自动重启只在「没有未暂停的播放会话」且「同步任务没在跑」时执行；否则只换文件，不重启 |
+| 换文件失败怎么办 | 顺序是「先复制成 .new 并核对大小 → 再改名 → 再换位」，任何一步失败都会把原文件放回原位，插件目录始终有一个可加载的 dll |
+| 网络不通怎么办 | 记一条失败日志（不刷屏，因为默认 6 小时才检查一次），插件功能完全不受影响。GitHub 访问不了时可以把「GitHub API 地址」改成镜像 |
+| 会不会被投毒 | 只认配置里的 `owner/repo` 的 Release；资产优先精确名 `Emby.JavDBPlaylists.dll`；有 `digest` 时强制校验 SHA256，没有时校验 PE 头 `MZ` 与文件大小 |
+
+不想让它动文件，就在插件设置里取消「启用自动更新」——「计划任务」里那个任务仍会跑，但什么都不做。
+想手动触发一次：插件设置 → 自动更新 → **立即检查**（只下载 + 换文件，**不会**重启，避免把你的浏览器会话踢掉）。
+
+### 2.5 兼容性
 
 | Emby 版本 | 目标框架 | 状态 |
 | --- | --- | --- |
@@ -187,6 +220,10 @@ dist/JavDBPlaylists.zip
 - 可改周期、可手动「运行」
 - 手动与定时同时触发时，第二次直接退出（不排队）
 
+另有 **JavDB 片单插件更新**（v1.7.0 起，同样默认每 6 小时）：
+检查 GitHub Release 并更新插件本身，详见 [2.4](#24-自动更新v170-起)。
+两个任务互不阻塞，但自动重启会避开「同步任务正在跑」的时刻。
+
 ### 3.7 内存与耗时
 
 索引只存 **`番号键 → InternalId`**，不持有 `BaseItem` 引用：
@@ -235,6 +272,19 @@ Emby 库索引完成：扫描 274552 项（14 页），识别出番号 241871 �
 唯一无法完全消除的是**磁盘/数据库的瞬时压力**：扫描要读 27 万行元数据。
 如果服务器同时在跑「扫描媒体库」或大量刮削，两者叠加会让那几分钟变慢 ——
 建议把本任务的定时避开媒体库扫描时段（默认每 6 小时一次，通常错开即可）。
+
+### 3.8 自动更新设置
+
+| 项 | 默认 | 说明 |
+| --- | --- | --- |
+| 启用自动更新 | 开 | 关掉后计划任务不再查 GitHub（「立即检查」仍可用） |
+| 空闲时自动重启 | 开 | 换好文件后，在没人播放、同步任务不在跑时重启 Emby 生效 |
+| 检查间隔 | 6 小时 | 1-168。注意这是「最短间隔」，任务本身的触发周期在「计划任务」里改 |
+| 更新仓库 | `Hazard804/Emby.JavDBPlaylists` | 分叉自己维护时改成自己的 `owner/repo` |
+| GitHub API 地址 | `https://api.github.com` | 网络受限时换成可用镜像 |
+
+> 未登录的 GitHub API 限流是 60 次/小时/IP。默认 6 小时一次，正常使用碰不到；
+> 如果服务器出口 IP 是共享 NAT，可能偶尔收到 403，日志会写「GitHub API 限流」，等一会儿就好。
 
 ---
 
@@ -353,6 +403,11 @@ src/Emby.JavDBPlaylists/
 ├── EmbyIntegration/
 │   ├── EmbyMediaMatcher.cs       ILibraryManager 搜索
 │   └── EmbyPlaylistWriter.cs     IPlaylistManager 写入
+├── Updater/
+│   ├── UpdateVersion.cs          版本解析 / 资产挑选 / 摘要校验（纯函数）
+│   ├── GitHubRelease.cs          Release JSON 模型与解析
+│   ├── UpdateState.cs            update.json 读写
+│   └── PluginUpdateService.cs    检查 → 下载 → 换文件 → 空闲重启
 ├── Tasks/SyncJavdbPlaylistsTask.cs
 ├── Api/JavdbPlaylistsService.cs  状态 / 测试登录接口
 └── Logging/                      PluginLog + SilentLogger

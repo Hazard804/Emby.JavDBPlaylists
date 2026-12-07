@@ -605,6 +605,66 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 
 ---
 
+## 9. 自动更新
+
+### 9.1 为什么不用 Emby 官方插件商店
+
+`IInstallationManager.GetLatestCompatibleVersion(name, guid, …)` 查的是官方 catalog，
+本插件没有发布到那里，拿不到我们。所以走自己发 GitHub Release 的路子，
+用 `api.github.com/repos/{owner}/{repo}/releases/latest` 做版本源。
+
+### 9.2 「换文件」的可行边界（实测）
+
+在 Windows + .NET 8 上验证过（`.tools/diag/swap`）：
+
+| 操作 | 结果 |
+| --- | --- |
+| `File.Delete` 已加载的 dll | ❌ `UnauthorizedAccessException` |
+| `File.Move`（改名）已加载的 dll | ✅ 成功 |
+| 改名后在同一路径放新文件 | ✅ 成功 |
+| 重启后删除 `.old` | ✅ 成功 |
+
+结论：**只能改名，不能删**。于是流程是
+
+```
+下载 → updates/{ver}/Emby.JavDBPlaylists.dll（先 .part，校验后改名）
+     → 复制成 插件目录/xxx.dll.new，核对大小
+     → 原 xxx.dll 改名为 xxx.dll.old
+     → xxx.dll.new 改名为 xxx.dll
+     → NotifyPendingRestart()；空闲时 IApplicationHost.Restart()
+```
+
+任一步失败都能把 `.old` 改回原名，插件目录始终有一个可加载的 dll。
+`.old` 在原进程退出前一直占用，所以清理放在下次任务开始时（`CleanupSiblings`）。
+
+### 9.3 校验与信任边界
+
+- 只信任配置里的 `owner/repo` 的 **latest 正式 Release**（`/latest` 天然排除 draft / prerelease）。
+- 资产优先精确名 `Emby.JavDBPlaylists.dll`；名字对不上时退而求其次找 `.dll`（排除 `.pdb`/symbols）。
+- `digest`（`sha256:…`）存在时强制校验 SHA256；不存在时校验 PE 头 `MZ` + 大小 > 20KB，
+  防止「代理返回了一个 HTML 错误页却被当成 dll 换上去」。
+- 不执行任何下载内容，只把它当文件替换。
+
+### 9.4 重启策略（为什么不是「下完就重启」）
+
+`IApplicationHost.Restart()` 会杀掉所有会话。所以只在三个条件同时满足时才调用：
+
+1. 配置 `AutoUpdateRestart = true`；
+2. `IApplicationHost.CanSelfRestart`（服务方式/宿主支持）；
+3. 当前没有任何「有 NowPlayingItem 且未暂停」的会话，且同步任务没在跑。
+
+否则只换文件 + `NotifyPendingRestart()`（Emby UI 会出现「需要重启」提示），
+等用户自己重启时生效。配置页的「立即检查」永远不重启（用户正在页面上）。
+
+### 9.5 DI 注意
+
+`AutoUpdateTask` 注入 `IServerApplicationHost` 再 `as IApplicationHost` 取重启能力 ——
+直接注入 `IApplicationHost` 一旦解析失败，任务会从「计划任务」里消失，代价太大。
+配置页的 HTTP 接口由 Emby 无参构造，拿不到 DI 实例，所以任务构造时把宿主转存到
+`PluginUpdateService.Register(...)`，供「立即检查」使用。
+
+---
+
 ## 11. 已知限制
 
 1. **只支持视频类播放列表**（`MediaType = "Video"`），不做音乐/照片。
@@ -612,7 +672,8 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
    Emby 的播放列表子项是 `LinkedChild` 抽象，公开 API 没有稳定的「媒体项 ID 列表」读法
    （`GetPlaylistItems` 需要传入全量 items 集合），所以不做精确差集。
 3. **不支持多账号**：一个插件实例只服务一个 JavDB 账号（换号会读到别人的收藏）。
-4. **索引每轮重建**：没有订阅 `ItemAdded` 事件做增量维护；对定时任务来说，一次 1-3 秒可以接受。
+4. **索引每轮重建**（懒构建：清单全被指纹跳过时不建）：没有订阅 `ItemAdded` 做增量维护；
+   27 万项一次分页扫描约 20 秒，对 6 小时一次的任务可接受。
 5. **没有图片/缩略图**：插件不提供缩略图，Emby 显示默认图标。
 6. **JavDB 域名/签名变更需要改代码**：签名密钥是编译期常量；域名可在配置里改。
 
@@ -625,3 +686,4 @@ suffix: 1-3 位字母 + 可选 0-2 位数字（C / UC / CD1）
 - 支持 Emby 的「合集（BoxSet）」而不只是播放列表
 - 配置页展示「未命中番号」列表，支持一键导出
 - 可选的 webhook 通知（同步完成/失败）
+- 自动更新走 Emby 官方 catalog（需要发布到官方仓库）

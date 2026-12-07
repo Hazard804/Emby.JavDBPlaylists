@@ -1,6 +1,7 @@
 using Emby.JavDBPlaylists.Javdb;
 using Emby.JavDBPlaylists.Logging;
 using Emby.JavDBPlaylists.Sync;
+using Emby.JavDBPlaylists.Updater;
 using MediaBrowser.Model.Services;
 
 namespace Emby.JavDBPlaylists.Api;
@@ -14,6 +15,18 @@ public sealed class GetJavdbPlaylistsStatus
 /// <summary>测试 JavDB 登录（会消耗一次登录态请求，可能需要等待十几秒）。</summary>
 [Route("/JavdbPlaylists/TestConnection", "POST", Summary = "测试 JavDB 登录")]
 public sealed class TestJavdbConnection
+{
+}
+
+/// <summary>读取插件自动更新状态（不触发网络请求）。</summary>
+[Route("/JavdbPlaylists/UpdateStatus", "GET", Summary = "插件更新状态")]
+public sealed class GetPluginUpdateStatus
+{
+}
+
+/// <summary>立即检查插件更新（会访问 GitHub，可能下载新版本但不重启）。</summary>
+[Route("/JavdbPlaylists/CheckUpdate", "POST", Summary = "立即检查插件更新")]
+public sealed class CheckPluginUpdate
 {
 }
 
@@ -230,4 +243,68 @@ public sealed class JavdbPlaylistsService : IService
             ["ok"] = false,
             ["message"] = message
         };
+
+    // ── 自动更新 ──────────────────────────────────────────────────────────
+
+    public object Get(GetPluginUpdateStatus request)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is null)
+        {
+            return Error("插件尚未初始化。");
+        }
+
+        var config = plugin.Configuration ?? new PluginConfiguration();
+        var state = PluginUpdateService.LoadState(PluginLog.Logger);
+
+        return new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["enabled"] = config.AutoUpdateEnabled,
+            ["autoRestart"] = config.AutoUpdateRestart,
+            ["checkHours"] = config.AutoUpdateCheckHours,
+            ["repository"] = config.UpdateRepository,
+            ["currentVersion"] = UpdateVersion.Describe(PluginUpdateService.CurrentVersion),
+            ["latestVersion"] = state.LatestVersion,
+            ["lastCheckUtc"] = state.LastCheckUtc?.ToString("O"),
+            ["lastStatus"] = state.LastStatus,
+            ["lastMessage"] = state.LastMessage,
+            ["stagedVersion"] = state.StagedVersion,
+            ["pendingRestart"] = state.PendingRestart,
+            ["appliedUtc"] = state.AppliedUtc?.ToString("O")
+        };
+    }
+
+    public async Task<object> Post(CheckPluginUpdate request)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is null)
+        {
+            return Error("插件尚未初始化。");
+        }
+
+        var config = plugin.Configuration ?? new PluginConfiguration();
+        var errors = config.Validate();
+        if (errors.Count > 0)
+        {
+            return Error(string.Join("；", errors));
+        }
+
+        // 只下载 + 换文件，不重启：用户正在页面上，重启会把他的会话踢掉。
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+
+        var outcome = await PluginUpdateService
+            .RunFromUiAsync(config, PluginLog.Logger, timeout.Token)
+            .ConfigureAwait(false);
+
+        return new Dictionary<string, object?>
+        {
+            ["ok"] = outcome.Ok,
+            ["status"] = outcome.Status,
+            ["message"] = outcome.Message,
+            ["currentVersion"] = outcome.CurrentVersion,
+            ["latestVersion"] = outcome.LatestVersion,
+            ["pendingRestart"] = outcome.PendingRestart
+        };
+    }
 }

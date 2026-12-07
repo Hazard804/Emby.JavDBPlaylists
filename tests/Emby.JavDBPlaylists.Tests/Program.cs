@@ -3,6 +3,7 @@ using Emby.JavDBPlaylists;
 using Emby.JavDBPlaylists.Javdb;
 using Emby.JavDBPlaylists.Logging;
 using Emby.JavDBPlaylists.Sync;
+using Emby.JavDBPlaylists.Updater;
 
 var failures = 0;
 var total = 0;
@@ -248,6 +249,61 @@ var f2 = SyncStateStore.ComputeFingerprint(new[] { "SSIS-001", "ABC-123" });
 CheckEqual("去重 + 顺序无关", f1, f2);
 Check("不同集合不同指纹", SyncStateStore.ComputeFingerprint(new[] { "ABC-123" }) != f1);
 Check("空集合稳定", SyncStateStore.ComputeFingerprint(Array.Empty<string>()) == SyncStateStore.ComputeFingerprint(new[] { "" }));
+
+Console.WriteLine("== 更新：版本解析与比较 ==");
+Check("v 前缀", UpdateVersion.ParseTag("v1.7.0") == new Version(1, 7, 0, 0), UpdateVersion.ParseTag("v1.7.0")?.ToString());
+Check("无前缀", UpdateVersion.ParseTag("1.7.0") == new Version(1, 7, 0, 0));
+Check("预发布后缀被丢弃", UpdateVersion.ParseTag("v1.8.0-beta.2") == new Version(1, 8, 0, 0), UpdateVersion.ParseTag("v1.8.0-beta.2")?.ToString());
+Check("非版本标签返回 null", UpdateVersion.ParseTag("nightly") is null);
+
+var current161 = new Version(1, 6, 1, 0);
+Check("新版本可识别", UpdateVersion.IsNewer("v1.7.0", current161));
+Check("同版本不算新（3 段 vs 4 段）", !UpdateVersion.IsNewer("v1.6.1", current161));
+Check("同版本带 4 段", !UpdateVersion.IsNewer("v1.6.1.0", current161));
+Check("旧版本不算新", !UpdateVersion.IsNewer("v1.5.9", current161));
+Check("Revision 递增算新", UpdateVersion.IsNewer("v1.6.1.1", current161));
+
+Check("资产优先精确名", UpdateVersion.PickAsset(new[] { "JavDBPlaylists.zip", "Emby.JavDBPlaylists.dll", "x.pdb" }) == "Emby.JavDBPlaylists.dll");
+Check("候选大小写不敏感", UpdateVersion.PickAsset(new[] { "emby.javdbplaylists.DLL" }) == "emby.javdbplaylists.DLL");
+Check("只有压缩包时返回 null", UpdateVersion.PickAsset(new[] { "a.zip", "b.pdb" }) is null);
+Check("空资产列表", UpdateVersion.PickAsset(Array.Empty<string>()) is null);
+
+Check("digest 解析", UpdateVersion.TryParseDigest("sha256:" + new string('a', 64), out var digestHex) && digestHex.Length == 64);
+Check("digest 算法不支持", !UpdateVersion.TryParseDigest("md5:" + new string('a', 32), out _));
+Check("digest 太长", !UpdateVersion.TryParseDigest("sha256:" + new string('a', 65), out _));
+
+var mzHead = new byte[] { 0x4D, 0x5A };
+var htmlHead = new byte[] { 0x3C, 0x21 };
+Check("PE 头通过", UpdateVersion.LooksLikeAssembly(mzHead, 100_000));
+Check("HTML 错误页被识别", !UpdateVersion.LooksLikeAssembly(htmlHead, 100_000));
+Check("太小不算 dll", !UpdateVersion.LooksLikeAssembly(mzHead, 1_000));
+
+CheckEqual("版本描述 3 段", "1.6.1", UpdateVersion.Describe(new Version(1, 6, 1, 0)));
+CheckEqual("版本描述带修订", "1.6.1.2", UpdateVersion.Describe(new Version(1, 6, 1, 2)));
+
+// 用真实 /releases/latest 响应的结构做解析测试：GitHub 字段全是下划线，
+// 写错一个名字就会「永远查不到更新」且不报错，所以这一步必须用真实结构的样例。
+const string releaseJson = """
+{"url":"https://api.github.com/repos/x/y/releases/1","tag_name":"v1.6.1","published_at":"2026-12-07T11:58:41Z","prerelease":false,"draft":false,
+ "assets":[{"name":"Emby.JavDBPlaylists.dll","size":183296,"digest":"sha256:2a9e697dc55c4a3b1373c27f3777525a7234e3c06c92220c2426969fd25eb573",
+            "browser_download_url":"https://github.com/x/y/releases/download/v1.6.1/Emby.JavDBPlaylists.dll"},
+           {"name":"JavDBPlaylists.zip","size":71788,"digest":"sha256:32aede55ba9f0ca78e73c1519adce062418aeaf401d5efe5087a264d1df32395",
+            "browser_download_url":"https://github.com/x/y/releases/download/v1.6.1/JavDBPlaylists.zip"}]}
+""";
+
+var parsedRelease = GitHubRelease.Parse(releaseJson);
+Check("Release 可解析", parsedRelease is not null);
+Check("tag 解析", parsedRelease?.TagName == "v1.6.1", parsedRelease?.TagName);
+Check("发布时间解析", parsedRelease?.PublishedAt is not null);
+Check("资产数量", parsedRelease?.AssetNames().Count == 2, parsedRelease?.AssetNames().Count.ToString());
+
+var pickedAssetName = UpdateVersion.PickAsset(parsedRelease?.AssetNames());
+Check("挑出 dll 资产", pickedAssetName == "Emby.JavDBPlaylists.dll", pickedAssetName);
+var pickedAsset = parsedRelease?.FindAsset(pickedAssetName);
+Check("资产带下载地址", pickedAsset?.DownloadUrl?.EndsWith(".dll") == true, pickedAsset?.DownloadUrl);
+Check("资产带 digest", UpdateVersion.TryParseDigest(pickedAsset?.Digest, out var assetDigest) && assetDigest.StartsWith("2a9e69", StringComparison.Ordinal));
+Check("同版本判定为已最新", !UpdateVersion.IsNewer(parsedRelease?.TagName, new Version(1, 6, 1, 0)));
+Check("解析空 JSON 安全", GitHubRelease.Parse("") is null && GitHubRelease.Parse(null) is null);
 
 Console.WriteLine("== 状态读写 ==");
 var tempDir = Path.Combine(Path.GetTempPath(), "javdb-playlists-tests-" + Guid.NewGuid().ToString("N"));

@@ -177,6 +177,29 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>同一次运行中，单个清单连续失败多少次后终止整轮（防止账号被封时刷屏）。</summary>
     public int AbortAfterConsecutiveFailures { get; set; } = 3;
 
+    // ── 自动更新 ──────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 是否自动检查并安装插件更新（GitHub Release）。
+    /// 关闭后「立即检查」按钮仍然可用。
+    /// </summary>
+    public bool AutoUpdateEnabled { get; set; } = true;
+
+    /// <summary>两次检查之间至少间隔多少小时（防止 GitHub API 每分钟被刷）。</summary>
+    public int AutoUpdateCheckHours { get; set; } = 6;
+
+    /// <summary>
+    /// 换好文件后是否在「没人播放、同步任务也没在跑」时自动重启 Emby 让新版本生效。
+    /// 关闭则只换文件，等你自己方便时重启。
+    /// </summary>
+    public bool AutoUpdateRestart { get; set; } = true;
+
+    /// <summary>更新来源仓库（owner/repo）。分叉自己维护时改这里。</summary>
+    public string UpdateRepository { get; set; } = "Hazard804/Emby.JavDBPlaylists";
+
+    /// <summary>GitHub API 根地址。网络受限时改成可用的镜像或代理。</summary>
+    public string UpdateApiBaseUrl { get; set; } = "https://api.github.com";
+
     /// <summary>
     /// 校验配置并返回错误列表（空列表 = 通过）。配置页保存前也会调用同一套规则的前端版本。
     /// </summary>
@@ -236,6 +259,25 @@ public class PluginConfiguration : BasePluginConfiguration
         if (IndexPageDelayMs < 0 || IndexPageDelayMs > 2_000)
         {
             errors.Add("索引页间停顿必须在 0-2000 毫秒之间。");
+        }
+
+        if (AutoUpdateCheckHours < 1 || AutoUpdateCheckHours > 168)
+        {
+            errors.Add("自动更新检查间隔必须在 1-168 小时之间。");
+        }
+
+        var repo = (UpdateRepository ?? string.Empty).Trim();
+        if (repo.Length > 0 &&
+            (repo.Count(ch => ch == '/') != 1 || repo.Any(char.IsWhiteSpace) || repo.StartsWith('/') || repo.EndsWith('/')))
+        {
+            errors.Add("更新仓库必须写成 owner/repo（例如 Hazard804/Emby.JavDBPlaylists）。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(UpdateApiBaseUrl) &&
+            (!Uri.TryCreate(UpdateApiBaseUrl, UriKind.Absolute, out var updateUri) ||
+             (updateUri.Scheme != Uri.UriSchemeHttp && updateUri.Scheme != Uri.UriSchemeHttps)))
+        {
+            errors.Add("GitHub API 地址必须是合法的 http/https 绝对地址。");
         }
 
         if (MaxRunMinutes < 5 || MaxRunMinutes > 1440)

@@ -44,6 +44,7 @@ define([], function () {
 
         this._on('btnTestConnection', function () { self.testConnection(); });
         this._on('btnRefreshStatus', function () { self.loadStatus(); });
+        this._on('btnCheckUpdate', function () { self.checkUpdate(); });
         this._on('btnLibraryAll', function () { self.setAllLibraries(true); });
         this._on('btnLibraryNone', function () { self.setAllLibraries(false); });
         this._on('btnLibraryReload', function () {
@@ -149,8 +150,14 @@ define([], function () {
             self.setChecked('chkVerboseLog', config.VerboseMatchingLog);
             self.setValue('txtMaxRunMinutes', config.MaxRunMinutes);
             self.setValue('txtAbortAfterFailures', config.AbortAfterConsecutiveFailures);
+            self.setChecked('chkAutoUpdate', config.AutoUpdateEnabled !== false);
+            self.setChecked('chkAutoUpdateRestart', config.AutoUpdateRestart !== false);
+            self.setValue('txtAutoUpdateHours', config.AutoUpdateCheckHours || 6);
+            self.setValue('txtUpdateRepository', config.UpdateRepository);
+            self.setValue('txtUpdateApiBaseUrl', config.UpdateApiBaseUrl);
 
             self.loadLibraries(config.SearchLibraryIds);
+            self.loadUpdateStatus();
             Dashboard.hideLoadingMsg();
         }, function () {
             Dashboard.hideLoadingMsg();
@@ -194,6 +201,11 @@ define([], function () {
             config.VerboseMatchingLog = self.isChecked('chkVerboseLog');
             config.MaxRunMinutes = self.getInt('txtMaxRunMinutes', 240);
             config.AbortAfterConsecutiveFailures = self.getInt('txtAbortAfterFailures', 3);
+            config.AutoUpdateEnabled = self.isChecked('chkAutoUpdate');
+            config.AutoUpdateRestart = self.isChecked('chkAutoUpdateRestart');
+            config.AutoUpdateCheckHours = self.getInt('txtAutoUpdateHours', 6);
+            config.UpdateRepository = self.getValue('txtUpdateRepository').trim();
+            config.UpdateApiBaseUrl = self.getValue('txtUpdateApiBaseUrl').trim();
 
             // 媒体库列表没读到时不要覆盖，避免把已有范围清空。
             if (self.libraryListLoaded) {
@@ -463,6 +475,88 @@ define([], function () {
             if (result) {
                 result.className = 'jp-warn';
                 result.textContent = '请求失败，请查看 Emby 日志。';
+            }
+        });
+    };
+
+    // ── 自动更新 ────────────────────────────────────────────────────────
+
+    JavdbPlaylistsConfigController.prototype.loadUpdateStatus = function () {
+        var self = this;
+        var hint = self.$('updateHint');
+
+        ApiClient.getJSON(ApiClient.getUrl('JavdbPlaylists/UpdateStatus')).then(function (status) {
+            self.renderUpdateStatus(status, hint);
+        }, function () {
+            if (hint) {
+                hint.textContent = '更新状态读取失败（插件可能尚未初始化）';
+            }
+        });
+    };
+
+    JavdbPlaylistsConfigController.prototype.renderUpdateStatus = function (status, hint) {
+        var self = this;
+        var box = self.$('updateResult');
+
+        if (!status || !status.ok) {
+            if (hint) {
+                hint.textContent = (status && status.message) || '暂无更新信息';
+            }
+            return;
+        }
+
+        var parts = ['当前版本 ' + (status.currentVersion || '未知')];
+
+        if (status.latestVersion && status.latestVersion !== status.currentVersion) {
+            parts.push('GitHub 最新 ' + status.latestVersion);
+        }
+
+        if (status.lastCheckUtc) {
+            parts.push('上次检查 ' + self.formatDate(status.lastCheckUtc));
+        }
+
+        if (status.pendingRestart) {
+            parts.push('⚠ 已下载 ' + (status.stagedVersion || '新版本') + '，重启 Emby 后生效');
+        }
+
+        if (hint) {
+            hint.textContent = parts.join(' · ');
+        }
+
+        if (box && status.lastMessage) {
+            box.className = status.lastStatus === 'failed' ? 'jp-warn' : 'jp-note';
+            box.textContent = (status.lastStatus || '') + '：' + status.lastMessage;
+        }
+    };
+
+    JavdbPlaylistsConfigController.prototype.checkUpdate = function () {
+        var self = this;
+        var box = self.$('updateResult');
+
+        if (box) {
+            box.className = 'jp-note';
+            box.textContent = '检查中（要访问 GitHub，可能需要十几秒）…';
+        }
+
+        Dashboard.showLoadingMsg();
+
+        // 只下载 + 换文件，不重启：这一下重启会把当前浏览器会话踢掉。
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JavdbPlaylists/CheckUpdate'),
+            dataType: 'json'
+        }).then(function (data) {
+            Dashboard.hideLoadingMsg();
+            if (box) {
+                box.className = data.ok ? 'jp-ok' : 'jp-warn';
+                box.textContent = data.message || (data.ok ? '已是最新版本' : '检查失败');
+            }
+            self.loadUpdateStatus();
+        }, function () {
+            Dashboard.hideLoadingMsg();
+            if (box) {
+                box.className = 'jp-warn';
+                box.textContent = '请求失败，请查看 Emby 日志。';
             }
         });
     };
