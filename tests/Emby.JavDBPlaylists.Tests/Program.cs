@@ -125,35 +125,54 @@ Check("合集标题提取多个", collectionKeys.Exact.Contains("ABC123") && col
     string.Join(",", collectionKeys.Exact));
 
 Console.WriteLine("== 搜索范围解析 ==");
-LibrarySelection.Parse("", out var invalidEmpty);
-Check("空配置 = 全库", LibrarySelection.Parse(null, out _).Count == 0 && invalidEmpty.Count == 0);
+Check("空配置 = 全库", LibrarySelection.Parse(null).Count == 0, "null");
+Check("空白配置 = 全库", LibrarySelection.Parse("   ,  ;  ").Count == 0, " blanks");
 
 var libA = Guid.Parse("11111111-1111-1111-1111-111111111111");
 var libB = Guid.Parse("22222222-2222-2222-2222-222222222222");
-var parsedScope = LibrarySelection.Parse($" {libA} ,\n{libB};{libA} ", out var invalidScope);
-Check("解析并去重", parsedScope.Count == 2 && parsedScope.Contains(libA) && parsedScope.Contains(libB),
+var parsedScope = LibrarySelection.Parse($" {libA} ,\n{libB};{libA} ");
+Check("解析并去重", parsedScope.Count == 2
+    && parsedScope.Contains(libA.ToString())
+    && parsedScope.Contains(libB.ToString()),
     string.Join(",", parsedScope));
-Check("合法输入无非法项", invalidScope.Count == 0, string.Join(",", invalidScope));
 
-LibrarySelection.Parse("movies,not-a-guid", out var invalidMixed);
-Check("非法项单独返回", invalidMixed.Count == 2, string.Join(",", invalidMixed));
+// 数字型 ItemId / 内部 ID（神医助手那类改版）：必须原样保留，不能当非法项丢掉
+var numericScope = LibrarySelection.Parse("233384, 364853,629069");
+Check("数字型库 ID 保留", numericScope.Count == 3 && numericScope.Contains("233384"), string.Join(",", numericScope));
+
+// 库名也是合法写法
+var nameScope = LibrarySelection.Parse("电影, 欧美AV");
+Check("库名保留", nameScope.Count == 2 && nameScope.Contains("欧美AV"), string.Join(",", nameScope));
+
+Check("超长标识被识别为非法", !LibrarySelection.LooksLikeIdentifier(new string('x', 201)));
+
+Console.WriteLine("== 库路径过滤 ==");
+var locations = new[] { @"T:\115\影视\电影", "X:/OMAV" };
+Check("Windows 路径命中", LibraryPathMatcher.IsUnderAny(@"T:\115\影视\电影\ABC-123\ABC-123.mp4", locations));
+Check("正向斜杠等价", LibraryPathMatcher.IsUnderAny("T:/115/影视/电影/ABC-123.mp4", locations));
+Check("Linux 路径命中", LibraryPathMatcher.IsUnderAny("/x/omav/abc-123.mp4", new[] { "/x/omav" }));
+Check("目录边界：电影2 不算电影", !LibraryPathMatcher.IsUnderAny(@"T:\115\影视\电影2\ABC-123.mp4", locations));
+Check("不相干盘符不命中", !LibraryPathMatcher.IsUnderAny(@"Z:\其他\ABC-123.mp4", locations));
+Check("空路径不命中", !LibraryPathMatcher.IsUnderAny(null, locations));
+Check("库路径带尾斜杠也命中", LibraryPathMatcher.IsUnderAny(@"X:\OMAV\movie.mkv", new[] { @"X:\OMAV\" }));
 
 var badScopeConfig = new PluginConfiguration
 {
     JavdbUsername = "u",
     JavdbPassword = "p",
-    SearchLibraryIds = "movies"
+    SearchLibraryIds = string.Join(",", Enumerable.Range(0, 70).Select(i => i.ToString()))
 };
-Check("非法库 ID 报错", badScopeConfig.Validate().Any(e => e.Contains("媒体库 ID")),
+Check("库过多才报错", badScopeConfig.Validate().Any(e => e.Contains("太多了")),
     string.Join("；", badScopeConfig.Validate()));
 
 var goodScopeConfig = new PluginConfiguration
 {
     JavdbUsername = "u",
     JavdbPassword = "p",
-    SearchLibraryIds = libA.ToString()
+    SearchLibraryIds = libA.ToString() + ",233384,电影"
 };
-Check("合法库 ID 通过校验", goodScopeConfig.Validate().Count == 0, string.Join("；", goodScopeConfig.Validate()));
+Check("三种写法都通过校验", goodScopeConfig.Validate().Count == 0,
+    string.Join("；", goodScopeConfig.Validate()));
 
 Console.WriteLine("== 配置校验 ==");
 var validConfig = new PluginConfiguration

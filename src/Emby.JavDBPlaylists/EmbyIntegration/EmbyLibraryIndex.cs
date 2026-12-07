@@ -164,13 +164,18 @@ public sealed class EmbyLibraryIndex
     {
         if (scope is null || !scope.IsRestricted)
         {
-            return libraryManager.GetItemList(
-                new InternalItemsQuery
-                {
-                    IncludeItemTypes = IndexedItemTypes,
-                    Recursive = true
-                },
-                cancellationToken) ?? Array.Empty<BaseItem>();
+            return LoadAllItems(libraryManager, cancellationToken);
+        }
+
+        // 有库拿不到 InternalId（数字型 ItemId 之外的异常情况）时，TopParentIds 查不全，
+        // 改成全库查询 + 路径前缀过滤：结果一样准确，只是省不掉遍历。
+        if (!scope.CanFilterByTopParent)
+        {
+            var all = LoadAllItems(libraryManager, cancellationToken);
+            var filtered = all.Where(item => scope.MatchesPath(item.Path)).ToArray();
+
+            logger.Info($"搜索范围（路径过滤）：全库 {all.Length} 项，命中范围 {filtered.Length} 项。");
+            return filtered;
         }
 
         var results = new List<BaseItem>();
@@ -231,17 +236,20 @@ public sealed class EmbyLibraryIndex
                 "搜索范围里的库都没有扫到视频项，但全库能查到媒体 —— 可能是当前 Emby 版本不支持按库过滤。" +
                 "本轮已退回全库扫描，请检查「搜索范围」勾选是否正确（或清空以搜索全库）。");
 
-            return libraryManager.GetItemList(
-                new InternalItemsQuery
-                {
-                    IncludeItemTypes = IndexedItemTypes,
-                    Recursive = true
-                },
-                cancellationToken) ?? Array.Empty<BaseItem>();
+            return LoadAllItems(libraryManager, cancellationToken);
         }
 
         return Array.Empty<BaseItem>();
     }
+
+    private static BaseItem[] LoadAllItems(ILibraryManager libraryManager, CancellationToken cancellationToken) =>
+        libraryManager.GetItemList(
+            new InternalItemsQuery
+            {
+                IncludeItemTypes = IndexedItemTypes,
+                Recursive = true
+            },
+            cancellationToken) ?? Array.Empty<BaseItem>();
 
     private static void AddKeys(
         Dictionary<string, List<BaseItem>> map,

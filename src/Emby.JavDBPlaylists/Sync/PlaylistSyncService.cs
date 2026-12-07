@@ -148,7 +148,7 @@ public sealed class PlaylistSyncService
             throw new JavdbConfigurationException(ex.Message);
         }
 
-        var matcher = new EmbyMediaMatcher(_libraryManager, _logger, config.VerboseMatchingLog, scope.InternalIds);
+        var matcher = new EmbyMediaMatcher(_libraryManager, _logger, config.VerboseMatchingLog, scope);
 
         // 全库索引：一次拉全库建键表，之后每个番号 O(1) 查表。
         // 失败不致命 —— 回退到逐个 SearchTerm 搜索（结果仍按标题边界校验）。

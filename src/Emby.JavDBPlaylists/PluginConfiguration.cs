@@ -231,12 +231,19 @@ public class PluginConfiguration : BasePluginConfiguration
             errors.Add("封禁冷却时间不应短于普通限流冷却时间。");
         }
 
-        LibrarySelection.Parse(SearchLibraryIds, out var invalidLibraryIds);
-        if (invalidLibraryIds.Count > 0)
+        // 搜索范围允许 GUID / 内部 ID / 库名三种写法，这里只做体量检查 ——
+        // 「是否真的存在这个库」要等运行时拿到 VirtualFolders 才能判断，
+        // 放在校验里会把「数字型 ItemId 的改版服务器」直接判死（真实踩过）。
+        var libraryTokens = LibrarySelection.Parse(SearchLibraryIds);
+        if (libraryTokens.Count > 64)
         {
-            errors.Add(
-                $"搜索范围里有 {invalidLibraryIds.Count} 项不是合法的媒体库 ID（应为 GUID）：" +
-                string.Join(", ", invalidLibraryIds.Take(3)));
+            errors.Add($"搜索范围里有 {libraryTokens.Count} 项，太多了；只勾选确实要搜番号的库，或留空搜索全库。");
+        }
+
+        foreach (var token in libraryTokens.Where(t => !LibrarySelection.LooksLikeIdentifier(t)))
+        {
+            errors.Add($"搜索范围里有无法识别的项：{token}");
+            break;
         }
 
         return errors;

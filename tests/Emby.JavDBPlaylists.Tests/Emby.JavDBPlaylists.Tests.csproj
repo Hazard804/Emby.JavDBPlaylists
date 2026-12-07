@@ -20,6 +20,7 @@
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\VideoCodeMatcher.cs" Link="VideoCodeMatcher.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\LibraryCodeKeyBuilder.cs" Link="LibraryCodeKeyBuilder.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\LibrarySelection.cs" Link="LibrarySelection.cs" />
+    <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\LibraryPathMatcher.cs" Link="LibraryPathMatcher.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Sync\SyncStateStore.cs" Link="SyncStateStore.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\Javdb\JavdbSignature.cs" Link="JavdbSignature.cs" />
     <Compile Include="..\..\src\Emby.JavDBPlaylists\PluginConfiguration.cs" Link="PluginConfiguration.cs" />
