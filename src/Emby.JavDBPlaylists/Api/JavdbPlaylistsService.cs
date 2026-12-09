@@ -26,6 +26,37 @@ public sealed class TestJavdbConnection
     public string? UserId { get; set; }
 }
 
+/// <summary>
+/// 取一张登录验证码。
+///
+/// 走插件自己的域名而不是让浏览器直连源站：Emby 的 CSP 因版本/部署方式而异，
+/// 前端直连外部域名在别人的机器上很可能被拦；插件转发则只依赖同源。
+/// </summary>
+[Route("/JavdbPlaylists/Captcha", "POST", Summary = "获取 JavDB 登录验证码")]
+public sealed class GetJavdbLoginCaptcha
+{
+    /// <summary>取哪个用户的账号配置；留空 = 当前登录用户（管理员留空则用全局配置）。</summary>
+    public string? UserId { get; set; }
+}
+
+/// <summary>
+/// 带验证码登录，成功后把 token 存到磁盘，之后的定时任务直接复用。
+///
+/// 这是「源站强制验证码」之后唯一还能拿到登录态的入口 ——
+/// 后台任务没法自己过验证码，只能靠人在这里过这一次。
+/// </summary>
+[Route("/JavdbPlaylists/Login", "POST", Summary = "带验证码登录并保存 token")]
+public sealed class JavdbCaptchaLogin
+{
+    public string? UserId { get; set; }
+
+    /// <summary>验证码对应的 key（<c>/JavdbPlaylists/Captcha</c> 返回的那个，一次性）。</summary>
+    public string CaptchaKey { get; set; } = string.Empty;
+
+    /// <summary>用户看图输入的内容。</summary>
+    public string Captcha { get; set; } = string.Empty;
+}
+
 /// <summary>读取插件自动更新状态（不触发网络请求）。</summary>
 [Route("/JavdbPlaylists/UpdateStatus", "GET", Summary = "插件更新状态")]
 public sealed class GetPluginUpdateStatus
@@ -215,50 +246,17 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             return Error("插件尚未初始化。");
         }
 
-        var actor = CurrentUser();
-        if (actor is null)
+        var (target, resolveError) = ResolveJavdbTarget(request.UserId);
+        if (target is null)
         {
-            return Error("无法识别当前登录用户，请重新登录 Emby 后再试。");
+            return Error(resolveError);
         }
 
-        var isAdmin = actor.Policy?.IsAdministrator == true;
+        var isAdmin = target.IsAdmin;
         var config = plugin.Configuration ?? new PluginConfiguration();
-
-        var targetUserId = UserPlaylistProfile.NormalizeUserId(request.UserId);
-        if (targetUserId.Length == 0)
-        {
-            targetUserId = actor.Id.ToString("N");
-        }
-
-        if (!ProfileAccess.IsSelf(actor.Id.ToString("N"), targetUserId) && !isAdmin)
-        {
-            return Error("没有权限测试其他用户的 JavDB 账号。");
-        }
-
-        // 多用户模式：用自己的（或管理员指定的）那份配置；否则必须管理员才能测全局账号。
-        PluginConfiguration effective;
-        string stateFileName;
-        if (config.EnableMultiUserPlaylists)
-        {
-            var profile = ResolveStore().Load(targetUserId);
-            if (profile is null)
-            {
-                return Error("这个用户还没有保存过片单配置。");
-            }
-
-            effective = config.ForUser(profile);
-            stateFileName = $"state-{targetUserId}.json";
-        }
-        else
-        {
-            if (!isAdmin)
-            {
-                return Error("多用户模式未启用：测试 JavDB 登录是管理员操作。");
-            }
-
-            effective = config;
-            stateFileName = "state.json";
-        }
+        var effective = target.Config;
+        var stateFileName = target.StateFileName;
+        var targetUserId = target.UserId;
 
         var errors = effective.Validate();
         if (errors.Count > 0)
@@ -287,15 +285,217 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
                 "本次不发送任何请求。");
         }
 
-        // 登录 + 资料两个请求，最坏情况要等两个 20 秒间隔，给 90 秒上限。
+        // 现在只发一个请求（读 /v1/users 验证 token），但限流的随机间隔 + 30 秒超时
+        // 叠加起来仍可能接近一分钟，留 90 秒余量。
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
 
-        var result = await TestLoginAsync(effective, timeout.Token).ConfigureAwait(false);
+        var result = await TestLoginAsync(effective, stateDirectory, timeout.Token).ConfigureAwait(false);
 
         await PersistTestCooldownAsync(cooldownStores, result).ConfigureAwait(false);
 
         return result;
     }
+
+    // ── 验证码登录（源站 2026-12 起强制） ────────────────────────────────
+
+    /// <summary>
+    /// 取一张验证码给配置页显示。
+    ///
+    /// 由插件转发而不是前端直连源站：这样只依赖同源，不受 Emby 的 CSP 影响，
+    /// 也让签名/限流/超时策略和其余请求保持一致。
+    /// </summary>
+    public async Task<object> Post(GetJavdbLoginCaptcha request)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is null)
+        {
+            return Error("插件尚未初始化。");
+        }
+
+        var (target, resolveError) = ResolveJavdbTarget(request.UserId);
+        if (target is null)
+        {
+            return Error(resolveError);
+        }
+
+        if (target.Config.JavdbUsername.Length == 0)
+        {
+            return Error("请先填写 JavDB 用户名/邮箱并保存，再获取验证码。");
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tokenStore = new JavdbTokenStore(plugin.StateDirectory, PluginLog.Logger);
+
+        using var client = new JavdbApiClient(
+            target.Config.JavdbBaseUrl,
+            target.Config.JavdbUsername,
+            target.Config.JavdbPassword,
+            BuildLimiter(target.Config),
+            PluginLog.Logger,
+            TimeSpan.FromMinutes(target.Config.RateLimitCooldownMinutes),
+            TimeSpan.FromMinutes(target.Config.BannedCooldownMinutes),
+            initialToken: tokenStore.LoadToken(target.Config.JavdbUsername));
+
+        try
+        {
+            var (key, image) = await client.FetchCaptchaAsync(timeout.Token).ConfigureAwait(false);
+
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["key"] = key,
+                ["image"] = "data:image/gif;base64," + Convert.ToBase64String(image),
+                ["account"] = target.Config.JavdbUsername,
+                ["savedToken"] = DescribeSavedToken(tokenStore, target.Config.JavdbUsername)
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            return Error("获取验证码超时（30 秒）。请检查 Emby 服务器到源站的网络。");
+        }
+        catch (JavdbException ex)
+        {
+            return Error($"获取验证码失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 带验证码登录，成功后把 token 落盘。
+    ///
+    /// 返回体刻意把 <c>action</c> 原样带出：前端要区分「验证码错」（换图重试）
+    /// 和「密码错 / 账号不存在」（换图没用，得改密码），否则用户会被反复要求输码。
+    /// </summary>
+    public async Task<object> Post(JavdbCaptchaLogin request)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is null)
+        {
+            return Error("插件尚未初始化。");
+        }
+
+        var (target, resolveError) = ResolveJavdbTarget(request.UserId);
+        if (target is null)
+        {
+            return Error(resolveError);
+        }
+
+        var captchaKey = (request.CaptchaKey ?? string.Empty).Trim();
+        var captcha = (request.Captcha ?? string.Empty).Trim();
+
+        if (captchaKey.Length == 0)
+        {
+            return Error("验证码已失效（key 为空），请点图片换一张再试。");
+        }
+
+        if (captcha.Length == 0)
+        {
+            return Error("请输入验证码。");
+        }
+
+        if (target.Config.JavdbUsername.Length == 0)
+        {
+            return Error("请先填写 JavDB 用户名/邮箱并保存，再登录。");
+        }
+
+        var tokenStore = new JavdbTokenStore(plugin.StateDirectory, PluginLog.Logger);
+        var username = target.Config.JavdbUsername;
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        using var client = new JavdbApiClient(
+            target.Config.JavdbBaseUrl,
+            username,
+            target.Config.JavdbPassword,
+            BuildLimiter(target.Config),
+            PluginLog.Logger,
+            TimeSpan.FromMinutes(target.Config.RateLimitCooldownMinutes),
+            TimeSpan.FromMinutes(target.Config.BannedCooldownMinutes),
+            initialToken: tokenStore.LoadToken(username),
+            // 登录成功即刻落盘：这是整个方案的核心，下一轮同步任务直接读它。
+            onTokenRefreshed: (token, obtainedUtc) => tokenStore.Save(username, token, obtainedUtc));
+
+        var result = await client.TryLoginAsync(captchaKey, captcha, timeout.Token).ConfigureAwait(false);
+
+        if (!result.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["action"] = result.Action,
+                ["message"] = result.Message,
+                // 只有「验证码打错」值得换一张图重试；密码错/不存在账号换图毫无意义。
+                ["captchaFailed"] = result.IsCaptchaFailure,
+                ["blockSeconds"] = result.Cooldown is { } cooldown ? (int)cooldown.TotalSeconds : 0
+            };
+        }
+
+        // 登录成功 = 源站确认账号可用：这是唯一能安全解除冷却的时机。
+        await ClearCooldownAfterLoginAsync(plugin, target).ConfigureAwait(false);
+
+        return new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["message"] = $"登录成功，登录态已保存（账号 {username}），定时任务会直接复用。",
+            ["account"] = username,
+            ["savedToken"] = DescribeSavedToken(tokenStore, username)
+        };
+    }
+
+    /// <summary>把「已保存的登录态」投影成前端可展示的摘要（不含 token 本身）。</summary>
+    private static Dictionary<string, object?> DescribeSavedToken(JavdbTokenStore store, string username)
+    {
+        var saved = store.Load(username);
+        return new Dictionary<string, object?>
+        {
+            ["hasToken"] = saved is not null,
+            ["obtainedUtc"] = saved?.ObtainedUtc.ToString("O"),
+            ["username"] = saved?.Username ?? string.Empty
+        };
+    }
+
+    /// <summary>
+    /// 登录成功后清掉残留冷却。
+    ///
+    /// 多用户模式要清两份：用户自己那份 <c>state-&lt;uid&gt;.json</c>（他的同步报告读它），
+    /// 以及全局 <c>state.json</c>（调度任务真正读的那份，账号级冷却）。
+    /// 只清一份的话，用户刚授权成功却仍看到「冷却中」。
+    /// </summary>
+    private static async Task ClearCooldownAfterLoginAsync(Plugin plugin, JavdbTarget target)
+    {
+        var stateDirectory = target.Config.EnableMultiUserPlaylists
+            ? Path.Combine(plugin.StateDirectory, "users")
+            : plugin.StateDirectory;
+
+        var stores = new List<SyncStateStore>
+        {
+            new(stateDirectory, PluginLog.Logger, target.StateFileName)
+        };
+
+        if (target.Config.EnableMultiUserPlaylists)
+        {
+            stores.Add(new SyncStateStore(plugin.StateDirectory, PluginLog.Logger));
+        }
+
+        foreach (var store in stores)
+        {
+            try
+            {
+                await store.ClearCooldownAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                PluginLog.Logger.Warn($"登录成功后清除冷却失败（{store.FilePath}）：{ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>与其余请求同一套限流参数，避免登录路径绕过随机间隔。</summary>
+    private static JavdbRateLimiter BuildLimiter(PluginConfiguration config) =>
+        new(
+            TimeSpan.FromSeconds(config.AuthRequestMinDelaySeconds),
+            TimeSpan.FromSeconds(config.AuthRequestMaxDelaySeconds),
+            TimeSpan.FromMilliseconds(config.AnonymousRequestMinDelayMs),
+            TimeSpan.FromMilliseconds(config.AnonymousRequestMaxDelayMs));
 
     /// <summary>
     /// 把「测试登录」的结果落成冷却状态。
@@ -358,8 +558,16 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
         }
     }
 
+    /// <summary>
+    /// 用<b>已保存的 token</b>验证账号可用性。
+    ///
+    /// 不再重新走「账号 + 密码」登录：源站要图形验证码，后台静默登录必然失败，
+    /// 失败还会被当成"凭证问题"写 60 秒冷却，表现成「反复提示登录失败」。
+    /// 没有 token 时直接告诉用户该去点哪个按钮 —— 这是唯一可执行的下一步。
+    /// </summary>
     private static async Task<Dictionary<string, object?>> TestLoginAsync(
         PluginConfiguration config,
+        string stateDirectory,
         CancellationToken cancellationToken)
     {
         var limiter = new JavdbRateLimiter(
@@ -370,6 +578,19 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
 
         var startedAt = DateTimeOffset.UtcNow;
 
+        var tokenStore = new JavdbTokenStore(stateDirectory, PluginLog.Logger);
+        var savedToken = tokenStore.LoadToken(config.JavdbUsername);
+        if (string.IsNullOrWhiteSpace(savedToken))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["needsAuthorization"] = true,
+                ["message"] = "没有保存的 JavDB 登录态。源站登录需要图形验证码，"
+                              + "请先点上面的「登录并保存 token」，成功后再测试。"
+            };
+        }
+
         using var client = new JavdbApiClient(
             config.JavdbBaseUrl,
             config.JavdbUsername,
@@ -377,7 +598,8 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             limiter,
             PluginLog.Logger,
             TimeSpan.FromMinutes(config.RateLimitCooldownMinutes),
-            TimeSpan.FromMinutes(config.BannedCooldownMinutes));
+            TimeSpan.FromMinutes(config.BannedCooldownMinutes),
+            initialToken: savedToken);
 
         try
         {
@@ -387,7 +609,7 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             return new Dictionary<string, object?>
             {
                 ["ok"] = true,
-                ["message"] = $"登录成功，账号：{account}。两个请求耗时 {elapsed:F1} 秒（含随机间隔）。",
+                ["message"] = $"登录态有效，账号：{account}。耗时 {elapsed:F1} 秒（含随机间隔）。",
                 ["account"] = account,
                 ["elapsedSeconds"] = Math.Round(elapsed, 1)
             };
@@ -464,6 +686,70 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             ["ok"] = false,
             ["message"] = message
         };
+
+    /// <summary>
+    /// 一次 API 调用要操作的账号配置：多用户模式取那个用户的 profile，否则取全局。
+    ///
+    /// 抽出来是因为「测试登录」「取验证码」「带码登录」三个端点需要完全一致的
+    /// 权限判定与账号解析 —— 各写一份必然只改一处、漏两处
+    /// （典型症状：管理员能测通、普通用户点了却没反应）。
+    /// </summary>
+    private sealed record JavdbTarget(
+        PluginConfiguration Config,
+        string UserId,
+        string StateFileName,
+        bool IsAdmin);
+
+    private (JavdbTarget? Target, string Error) ResolveJavdbTarget(string? requestedUserId)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is null)
+        {
+            return (null, "插件尚未初始化。");
+        }
+
+        var actor = CurrentUser();
+        if (actor is null)
+        {
+            return (null, "无法识别当前登录用户，请重新登录 Emby 后再试。");
+        }
+
+        var isAdmin = actor.Policy?.IsAdministrator == true;
+        var config = plugin.Configuration ?? new PluginConfiguration();
+
+        var targetUserId = UserPlaylistProfile.NormalizeUserId(requestedUserId);
+        if (targetUserId.Length == 0)
+        {
+            targetUserId = actor.Id.ToString("N");
+        }
+
+        if (!ProfileAccess.IsSelf(actor.Id.ToString("N"), targetUserId) && !isAdmin)
+        {
+            return (null, "没有权限操作其他用户的 JavDB 账号。");
+        }
+
+        if (config.EnableMultiUserPlaylists)
+        {
+            var profile = ResolveStore().Load(targetUserId);
+            if (profile is null)
+            {
+                return (null, "这个用户还没有保存过片单配置。");
+            }
+
+            return (new JavdbTarget(
+                config.ForUser(profile),
+                targetUserId,
+                $"state-{targetUserId}.json",
+                isAdmin), string.Empty);
+        }
+
+        if (!isAdmin)
+        {
+            return (null, "多用户模式未启用：JavDB 账号操作是管理员操作。");
+        }
+
+        return (new JavdbTarget(config, targetUserId, "state.json", isAdmin), string.Empty);
+    }
 
     // ── 状态聚合 ──────────────────────────────────────────────────────────
 

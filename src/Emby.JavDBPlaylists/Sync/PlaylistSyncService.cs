@@ -382,6 +382,18 @@ public sealed class PlaylistSyncService
 
         var deadline = DateTimeOffset.UtcNow.AddMinutes(config.MaxRunMinutes);
 
+        // 登录态从磁盘来：源站登录要图形验证码，后台任务自己过不了。
+        // 没有已保存的 token 就直接失败，而不是退回「账号 + 密码」——
+        // 后者只会拿到误导性的 UpgradeRequired，还会把登录失败冷却写下去。
+        var tokenStore = new JavdbTokenStore(plugin.StateDirectory, _logger);
+        var savedToken = tokenStore.LoadToken(config.JavdbUsername);
+        if (string.IsNullOrWhiteSpace(savedToken))
+        {
+            _logger.Warn(
+                $"账号 {config.JavdbUsername} 没有已保存的 JavDB 登录态。"
+                + "源站登录需要图形验证码，请到插件配置页点「登录并保存 token」后再同步。");
+        }
+
         using var client = new JavdbApiClient(
             config.JavdbBaseUrl,
             config.JavdbUsername,
@@ -389,7 +401,13 @@ public sealed class PlaylistSyncService
             limiter,
             _logger,
             TimeSpan.FromMinutes(config.RateLimitCooldownMinutes),
-            TimeSpan.FromMinutes(config.BannedCooldownMinutes));
+            TimeSpan.FromMinutes(config.BannedCooldownMinutes),
+            initialToken: savedToken,
+            // 后台路径本身不会登录（allowInteractiveLogin 默认 false），所以这个回调
+            // 在同步任务里基本不会触发；保留它是为了将来接「外部 OCR 自动重登」时
+            // 能沿用同一套落盘逻辑，不必再改这里。
+            onTokenRefreshed: (token, obtainedUtc) =>
+                tokenStore.Save(config.JavdbUsername, token, obtainedUtc));
 
         // 搜索范围：只在用户勾选的媒体库里建索引 / 搜索。
         // 配置了库但一个都解析不出来时抛配置异常 —— 静默退回全库会让「省成本」失效。

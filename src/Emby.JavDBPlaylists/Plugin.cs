@@ -24,7 +24,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <summary>配置页资源名（与 csproj 的 EmbeddedResource 逻辑名一致）。</summary>
     public const string ConfigPageResource = "Emby.JavDBPlaylists.Configuration.config.html";
 
-    /// <summary>配置页控制器资源名。页面 HTML 通过 <c>data-controller="__plugin/JavdbPlaylistsjs185"</c> 引用它。</summary>
+    /// <summary>配置页控制器资源名。页面 HTML 通过 <c>data-controller="__plugin/JavdbPlaylistsjs190"</c> 引用它。</summary>
     public const string ConfigScriptResource = "Emby.JavDBPlaylists.Configuration.config.js";
 
     /// <summary>
@@ -37,7 +37,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// 表现就是「插件显示在列表里但点开是空白」）。URL 固定为 <c>?name=页名</c>，
     /// 也就没法用 <c>?v=</c> 破缓存 —— 需要破缓存时改这个页名，并同步改 config.html 的 data-controller。
     /// </summary>
-    public const string ConfigScriptPage = "JavdbPlaylistsjs185";
+    public const string ConfigScriptPage = "JavdbPlaylistsjs190";
 
     public static Plugin? Instance { get; private set; }
 

@@ -45,6 +45,20 @@ public sealed class JavdbApiClient : IDisposable
     private readonly TimeSpan _bannedCooldown;
     private readonly SemaphoreSlim _loginLock = new(1, 1);
 
+    /// <summary>
+    /// 是否允许在缺 token 时自己走「账号 + 密码」登录。
+    ///
+    /// 默认 <c>false</c>：源站自 2026-12 起登录必须过图形验证码，后台任务不可能自己过。
+    /// 拿 token 的唯一入口是配置页那次交互式登录（<see cref="TryLoginAsync"/>），
+    /// 之后所有路径都复用磁盘上的 token（见 <c>JavdbTokenStore</c>）。
+    /// 置 <c>true</c> 只会在这里硬失败在验证码上，并把「登录失败」冷却一路写下去 ——
+    /// 现有调用方没有一个传 true，保留它是为了在有人误开时留下可读的现场。
+    /// </summary>
+    private readonly bool _allowInteractiveLogin;
+
+    /// <summary>登录成功后把 token 交出去（同步任务用它落盘，下一轮就不必再登录）。</summary>
+    private readonly Action<string, DateTimeOffset>? _onTokenRefreshed;
+
     private string _token = string.Empty;
     private DateTimeOffset _tokenExpiresAt = DateTimeOffset.MinValue;
     private DateTimeOffset _loginBlockedUntil = DateTimeOffset.MinValue;
@@ -57,7 +71,10 @@ public sealed class JavdbApiClient : IDisposable
         JavdbRateLimiter limiter,
         ILogger logger,
         TimeSpan rateLimitCooldown,
-        TimeSpan bannedCooldown)
+        TimeSpan bannedCooldown,
+        string? initialToken = null,
+        Action<string, DateTimeOffset>? onTokenRefreshed = null,
+        bool allowInteractiveLogin = false)
     {
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
@@ -70,7 +87,17 @@ public sealed class JavdbApiClient : IDisposable
         _logger = logger;
         _rateLimitCooldown = rateLimitCooldown;
         _bannedCooldown = bannedCooldown;
+        _allowInteractiveLogin = allowInteractiveLogin;
+        _onTokenRefreshed = onTokenRefreshed;
         Limiter = limiter;
+
+        // 复用配置页保存的登录态：JWT 没有 exp，能用到源站主动作废为止。
+        // 这里不验签/不解码，只当作「已经登录过」的凭据；真正的失效信号是 401 或 JWTVerificationError。
+        if (!string.IsNullOrWhiteSpace(initialToken))
+        {
+            _token = initialToken.Trim();
+            _tokenExpiresAt = DateTimeOffset.MaxValue;
+        }
 
         _http = new HttpClient(new SocketsHttpHandler
             {
@@ -100,18 +127,62 @@ public sealed class JavdbApiClient : IDisposable
 
     // ── 对外业务方法 ──────────────────────────────────────────────────────
 
-    /// <summary>登录并返回 token。调用方通常用 <see cref="EnsureTokenAsync"/>。</summary>
-    public async Task<string> LoginAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// 交互式登录：账号 + 密码 + 图形验证码。
+    ///
+    /// 只该被配置页那条链路调用（用户正坐在浏览器前看图输码）。
+    /// 后台任务即便拿到账号密码也不该走这条路 —— 源站一定会要求验证码。
+    /// 所有失败都收敛成 <see cref="JavdbLoginResult"/>，不向上抛业务异常。
+    /// </summary>
+    public async Task<JavdbLoginResult> TryLoginAsync(
+        string captchaKey,
+        string captcha,
+        CancellationToken cancellationToken)
     {
         if (!HasCredentials)
         {
-            throw new JavdbConfigurationException("未配置 JavDB 账号或密码，无法登录。");
+            return new JavdbLoginResult { Message = "未配置 JavDB 账号或密码。" };
         }
 
         await _loginLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await LoginCoreAsync(cancellationToken).ConfigureAwait(false);
+            var token = await LoginCoreAsync(captchaKey, captcha, cancellationToken).ConfigureAwait(false);
+            return new JavdbLoginResult { Ok = true, Token = token, Message = "登录成功。" };
+        }
+        catch (JavdbBannedException ex)
+        {
+            return new JavdbLoginResult
+            {
+                Action = "Banned",
+                Message = ex.Message,
+                Cooldown = ex.Cooldown
+            };
+        }
+        catch (JavdbRateLimitException ex)
+        {
+            return new JavdbLoginResult
+            {
+                Action = "RateLimited",
+                Message = ex.Message,
+                Cooldown = ex.Cooldown
+            };
+        }
+        catch (JavdbAuthenticatedFailureException ex)
+        {
+            return new JavdbLoginResult { Action = ex.Action, Message = ex.Message };
+        }
+        catch (JavdbCooldownException ex)
+        {
+            return new JavdbLoginResult { Action = "Cooldown", Message = ex.Message };
+        }
+        catch (JavdbNetworkException ex)
+        {
+            return new JavdbLoginResult { Action = "NetworkError", Message = ex.Message };
+        }
+        catch (JavdbApiException ex)
+        {
+            return new JavdbLoginResult { Action = ex.Action, Message = ex.Message };
         }
         finally
         {
@@ -132,6 +203,15 @@ public sealed class JavdbApiClient : IDisposable
             throw new JavdbConfigurationException("未配置 JavDB 账号或密码，无法访问需要登录的接口。");
         }
 
+        // 后台路径不再自己登录：源站要验证码，硬登只会把「登录失败」冷却写下去，
+        // 还会在日志里刷一堆迷惑性的「請更新 App」。这里直接把可执行的动作告诉用户。
+        if (!_allowInteractiveLogin)
+        {
+            throw new JavdbAuthenticationException(
+                $"没有可用的 JavDB 登录态（账号 {_username}）。源站登录需要图形验证码，" +
+                "请到插件配置页点「登录并保存 token」重新授权后再同步。");
+        }
+
         await _loginLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -150,7 +230,7 @@ public sealed class JavdbApiClient : IDisposable
 
             try
             {
-                return await LoginCoreAsync(cancellationToken).ConfigureAwait(false);
+                return await LoginCoreAsync(string.Empty, string.Empty, cancellationToken).ConfigureAwait(false);
             }
             catch (JavdbAuthenticatedFailureException ex)
             {
@@ -377,7 +457,17 @@ public sealed class JavdbApiClient : IDisposable
 
     // ── 登录 ──────────────────────────────────────────────────────────────
 
-    private async Task<string> LoginCoreAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// 发一次登录请求。
+    ///
+    /// <paramref name="captchaKey"/> / <paramref name="captcha"/> 为空时不会凭空变出验证码 ——
+    /// 源站会返回误导性的 <c>UpgradeRequired</c>（"請更新 App 到最新版本後再試"）。
+    /// 这条错误文案必须翻译掉，否则下一次排查还会被"版本要升级"带偏。
+    /// </summary>
+    private async Task<string> LoginCoreAsync(
+        string captchaKey,
+        string captcha,
+        CancellationToken cancellationToken)
     {
         var query = new Dictionary<string, string?>
         {
@@ -390,7 +480,10 @@ public sealed class JavdbApiClient : IDisposable
             ["system_version"] = "17.4",
             ["app_version"] = "official",
             ["app_version_number"] = "1.9.29",
-            ["app_channel"] = "official"
+            ["app_channel"] = "official",
+            // 缺这两个字段时源站返回 UpgradeRequired（伪错误），空串也判无效。
+            ["captcha_key"] = captchaKey ?? string.Empty,
+            ["captcha"] = captcha ?? string.Empty
         };
 
         var url = BuildUrl("/v1/sessions", query);
@@ -425,8 +518,17 @@ public sealed class JavdbApiClient : IDisposable
                     cooldown);
             }
 
+            if (string.Equals(action, "UpgradeRequired", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new JavdbAuthenticatedFailureException(
+                    "JavDB 登录失败：源站要求图形验证码，但本次请求没有带 captcha_key/captcha。"
+                    + "这条错误不是「App 版本太旧」，升级版本无效。",
+                    action);
+            }
+
             throw new JavdbAuthenticatedFailureException(
-                $"JavDB 登录失败：{message}{(action.Length > 0 ? $"（{action}）" : string.Empty)}");
+                $"JavDB 登录失败：{message}{(action.Length > 0 ? $"（{action}）" : string.Empty)}",
+                action);
         }
 
         var token = ReadNestedString(root, "data", "token");
@@ -436,13 +538,87 @@ public sealed class JavdbApiClient : IDisposable
         }
 
         _token = token;
-        _tokenExpiresAt = TryReadJwtExpiry(token) ?? DateTimeOffset.UtcNow.AddHours(12);
+        // JWT 只有 {id, username}、没有 exp。旧的「兜底 12 小时」纯粹是本地假定的寿命，
+        // 它唯一的效果是半夜把好 token 扔掉、然后卡在验证码上。
+        // 真正的失效信号是 401 / JWTVerificationError（见 ExecuteAsync）。
+        _tokenExpiresAt = TryReadJwtExpiry(token) ?? DateTimeOffset.MaxValue;
         _loginBlockedUntil = DateTimeOffset.MinValue;
         _lastLoginError = string.Empty;
         Limiter.ClearCooldown();
 
-        _logger.Info($"JavDB 登录成功，token 有效期至 {_tokenExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm}。");
+        _logger.Info(_tokenExpiresAt == DateTimeOffset.MaxValue
+            ? "JavDB 登录成功，token 无内嵌过期时间，将一直复用直到源站作废。"
+            : $"JavDB 登录成功，token 有效期至 {_tokenExpiresAt.ToLocalTime():yyyy-MM-dd HH:mm}。");
+
+        // 落盘失败不应该让「已经拿到 token」变成登录失败：本轮的 client 里 token 还在，
+        // 只是下一轮要重新授权。所以回调异常只记日志。
+        try
+        {
+            _onTokenRefreshed?.Invoke(token, DateTimeOffset.UtcNow);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"保存 JavDB 登录态的回调失败：{ex.Message}");
+        }
+
         return token;
+    }
+
+    /// <summary>
+    /// 取一张登录验证码。
+    ///
+    /// 返回 <c>(captcha_key, GIF 字节)</c>。key 是<b>一次性</b>的：提交一次错误后，
+    /// 同一个 key 再提交正确串也会被判 <c>InvalidCaptcha</c>，所以每次重试都要重新取图。
+    /// </summary>
+    public async Task<(string Key, byte[] Image)> FetchCaptchaAsync(CancellationToken cancellationToken)
+    {
+        var url = BuildUrl("/v1/auth/captcha", null);
+        var raw = await SendRawAsync(HttpMethod.Post, url, null, JavdbRequestKind.Authenticated, isLogin: true, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (raw.StatusCode == 429)
+        {
+            var cooldown = Limiter.EnterCooldown(_rateLimitCooldown, "验证码请求命中 HTTP 429");
+            throw new JavdbRateLimitException("JavDB 验证码接口被限流（HTTP 429）。", cooldown);
+        }
+
+        if (raw.StatusCode >= 400)
+        {
+            throw new JavdbApiException(
+                $"JavDB 验证码请求失败（HTTP {raw.StatusCode}）：{Truncate(raw.Body, 200)}",
+                string.Empty,
+                raw.StatusCode);
+        }
+
+        using var document = ParseJson(raw.Body, "验证码响应");
+        var root = document.RootElement;
+
+        if (TryReadSuccess(root, out var success) && !success)
+        {
+            throw new JavdbApiException(
+                $"JavDB 验证码请求失败：{ReadString(root, "message")}",
+                ReadString(root, "action"),
+                raw.StatusCode);
+        }
+
+        var key = ReadNestedString(root, "data", "captcha_key");
+        var image = ReadNestedString(root, "data", "image");
+        if (key.Length == 0 || image.Length == 0)
+        {
+            throw new JavdbApiException("JavDB 验证码响应缺少 captcha_key 或 image。", string.Empty, raw.StatusCode);
+        }
+
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(image);
+        }
+        catch (FormatException ex)
+        {
+            throw new JavdbApiException($"JavDB 验证码图片不是合法 base64：{ex.Message}", string.Empty, raw.StatusCode);
+        }
+
+        return (key, bytes);
     }
 
     // ── 请求编排 ──────────────────────────────────────────────────────────
@@ -491,14 +667,17 @@ public sealed class JavdbApiClient : IDisposable
             if (raw.StatusCode is 401 or 403)
             {
                 InvalidateToken($"HTTP {raw.StatusCode}");
-                if (useAuth && !relogged)
+                if (useAuth && !relogged && _allowInteractiveLogin)
                 {
                     relogged = true;
                     continue;
                 }
 
                 throw new JavdbAuthenticationException(
-                    $"JavDB 拒绝访问（HTTP {raw.StatusCode}，{path}），重登后仍失败。");
+                    useAuth
+                        ? $"JavDB 拒绝访问（HTTP {raw.StatusCode}，{path}）。"
+                          + "登录态已失效，源站登录需要图形验证码，请到插件配置页重新授权。"
+                        : $"JavDB 拒绝访问（HTTP {raw.StatusCode}，{path}）。");
             }
 
             if (raw.StatusCode >= 500)
@@ -530,9 +709,10 @@ public sealed class JavdbApiClient : IDisposable
 
             if (IsJwtFailure(action, message))
             {
-                if (!useAuth && HasCredentials && !upgradedToAuth)
+                if (!useAuth && !upgradedToAuth)
                 {
                     // 匿名端点被源站改成需登录：升级为带 token 重试，而不是当成失败。
+                    // 不要求本地有密码 —— 有已保存的 token 就够，源站认的是 Bearer。
                     _logger.Warn($"JavDB 匿名端点 {path} 要求登录，自动改用登录态重试。");
                     InvalidateToken("匿名端点要求登录");
                     upgradedToAuth = true;
@@ -540,7 +720,7 @@ public sealed class JavdbApiClient : IDisposable
                     continue;
                 }
 
-                if (useAuth && !relogged)
+                if (useAuth && !relogged && _allowInteractiveLogin)
                 {
                     _logger.Warn($"JavDB 登录态失效（{path}），重新登录后重试一次。");
                     InvalidateToken("JWTVerificationError");
@@ -551,7 +731,8 @@ public sealed class JavdbApiClient : IDisposable
 
                 document.Dispose();
                 throw new JavdbAuthenticationException(
-                    $"JavDB 登录态无效（{path}）：{message}{FormatAction(action)}");
+                    $"JavDB 登录态无效（{path}）：{message}{FormatAction(action)}。"
+                    + "源站登录需要图形验证码，请到插件配置页点「登录并保存 token」重新授权。");
             }
 
             if (IsBanned(action, message))
@@ -970,11 +1151,23 @@ public sealed class JavdbApiClient : IDisposable
     }
 
     /// <summary>登录凭证或响应结构问题（与「网络失败」区分，不重试）。</summary>
+    /// <summary>
+    /// 登录阶段的凭证/验证码失败。带 <see cref="Action"/> 是为了让配置页能区分
+    /// 「验证码打错」（必须换一张图重试）和「密码错 / 账号不存在」（换图没用）。
+    /// </summary>
     private sealed class JavdbAuthenticatedFailureException : JavdbException
     {
         public JavdbAuthenticatedFailureException(string message, Exception? inner = null)
             : base(message, inner)
         {
         }
+
+        public JavdbAuthenticatedFailureException(string message, string action)
+            : base(message)
+        {
+            Action = action ?? string.Empty;
+        }
+
+        public string Action { get; } = string.Empty;
     }
 }

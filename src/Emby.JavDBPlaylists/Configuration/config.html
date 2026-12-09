@@ -8,7 +8,7 @@
 <div id="JavdbPlaylistsConfigPage"
      data-role="page"
      class="page type-interior pluginConfigurationPage"
-     data-controller="__plugin/JavdbPlaylistsjs185"
+     data-controller="__plugin/JavdbPlaylistsjs190"
      data-title="JavDB Playlists"
      data-require="emby-input,emby-button,emby-checkbox,emby-select,emby-textarea">
 
@@ -89,6 +89,22 @@
                         <label class="inputLabel inputLabelUnfocused" for="txtProfilePassword">JavDB 密码（留空 = 沿用已保存的密码 / 全局账号）</label>
                         <input id="txtProfilePassword" type="password" is="emby-input" autocomplete="new-password" />
                     </div>
+                </div>
+
+                <div class="jp-captcha-row">
+                    <img id="imgProfileCaptcha" class="jp-captcha-img" alt="验证码" title="点击换一张" />
+                    <input id="txtProfileCaptcha" class="jp-captcha-input" type="text" is="emby-input"
+                           maxlength="6" placeholder="输入图中 5 位字母" autocomplete="off" spellcheck="false" />
+                    <button is="emby-button" type="button" id="btnProfileLogin" class="raised jp-captcha-button">
+                        <span>登录并保存</span>
+                    </button>
+                </div>
+
+                <div id="profileLoginResult" class="jp-note"></div>
+
+                <div class="jp-note">
+                    先保存上面的账号与密码，再过一次验证码。<br />
+                    源站登录强制图形验证码，定时任务无法自己过码；登录态会存在服务器上供后续同步复用。
                 </div>
 
                 <div class="inputContainer">
@@ -186,6 +202,41 @@
                     margin-top: 0.6em;
                 }
 
+                #JavdbPlaylistsConfigPage .jp-captcha-row {
+                    display: flex;
+                    flex-wrap: wrap;
+                    gap: 0.8em;
+                    align-items: center;
+                    margin: 0.6em 0 0.2em;
+                }
+
+                #JavdbPlaylistsConfigPage .jp-captcha-img {
+                    width: 150px;
+                    height: 53px;
+                    border-radius: 6px;
+                    border: 1px solid rgba(127, 127, 127, 0.35);
+                    background: #fff;
+                    cursor: pointer;
+                    object-fit: contain;
+                }
+
+                /* 未加载出图时留一块占位，避免按钮左右跳动。 */
+                #JavdbPlaylistsConfigPage .jp-captcha-img:not([src]) {
+                    background: repeating-linear-gradient(
+                        45deg, rgba(127, 127, 127, 0.12), rgba(127, 127, 127, 0.12) 6px,
+                        transparent 6px, transparent 12px);
+                }
+
+                #JavdbPlaylistsConfigPage .jp-captcha-input {
+                    width: 12em;
+                    flex: 0 0 auto;
+                }
+
+                #JavdbPlaylistsConfigPage .jp-captcha-button {
+                    flex: 0 0 auto;
+                    margin: 0;
+                }
+
                 #JavdbPlaylistsConfigPage .jp-library-list {
                     display: grid;
                     grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
@@ -249,6 +300,25 @@
                         <label class="inputLabel inputLabelUnfocused" for="txtJavdbPassword">密码</label>
                         <input id="txtJavdbPassword" type="password" is="emby-input" autocomplete="new-password" />
                     </div>
+                </div>
+
+                <div class="jp-captcha-row">
+                    <img id="imgJavdbCaptcha" class="jp-captcha-img" alt="验证码" title="点击换一张" />
+                    <input id="txtJavdbCaptcha" class="jp-captcha-input" type="text" is="emby-input"
+                           maxlength="6" placeholder="输入图中 5 位字母" autocomplete="off" spellcheck="false" />
+                    <button is="emby-button" type="button" id="btnJavdbLogin" class="raised jp-captcha-button">
+                        <span>登录并保存</span>
+                    </button>
+                </div>
+
+                <div id="javdbLoginResult" class="jp-note"></div>
+
+                <div class="jp-note">
+                    源站自 2026-12 起登录强制图形验证码，后台定时任务没法自己过。
+                    在这里过一次，登录态会存到服务器（<code>tokens/</code> 目录），
+                    之后的同步直接复用，不必再输。<br />
+                    注意：同一账号在手机 App / 网页登录会把这里的登录态顶下线，
+                    届时同步会提示「需要重新授权」，回来点一次即可。
                 </div>
 
                 <div class="jp-note">

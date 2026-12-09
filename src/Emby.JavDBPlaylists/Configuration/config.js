@@ -1,6 +1,14 @@
 define([], function () {
     'use strict';
 
+    // 验证码 UI 有两处：管理员「JavDB 账号」节，和普通用户自己的 profile 节。
+    // 多用户模式下普通用户看不到管理节，但他们的账号同样要过验证码 ——
+    // 只在一处放 UI 的话，普通用户的同步会永远卡在「需要重新授权」。
+    var CAPTCHA_SCOPES = {
+        admin: { img: 'imgJavdbCaptcha', input: 'txtJavdbCaptcha', result: 'javdbLoginResult' },
+        profile: { img: 'imgProfileCaptcha', input: 'txtProfileCaptcha', result: 'profileLoginResult' }
+    };
+
     // Emby 4.10 的插件配置页必须声明 data-controller，否则视图会一直带 page-hidden 不显示。
     // 页面 HTML 里的内联 <script> 是通过 innerHTML 插入的，浏览器不会执行，
     // 所以所有交互逻辑必须放在这个 AMD 控制器里。
@@ -15,6 +23,10 @@ define([], function () {
         this.users = [];
         this.profilesById = {};
         this.selectedUserId = '';
+        // 每个作用域当前的 captcha_key。key 是一次性的，登录后再提交同一个 key 必被判错。
+        this.captchaKeys = {};
+        // 每个作用域是否已经拉过图：避免打开页面、切换用户时反复消耗 captcha_key。
+        this.captchaLoaded = {};
         this.collectionTypeLabels = {
             movies: '电影',
             tvshows: '剧集',
@@ -51,6 +63,17 @@ define([], function () {
         }
 
         this._on('btnTestConnection', function () { self.testConnection(); });
+
+        this._on('btnJavdbLogin', function () { self.submitJavdbLogin('admin'); });
+        this._on('btnProfileLogin', function () { self.submitJavdbLogin('profile'); });
+
+        Object.keys(CAPTCHA_SCOPES).forEach(function (scope) {
+            var img = self.$(CAPTCHA_SCOPES[scope].img);
+            if (img) {
+                img.addEventListener('click', function () { self.loadJavdbCaptcha(scope); });
+            }
+        });
+
         this._on('btnRefreshStatus', function () { self.loadStatus(); });
         this._on('btnCheckUpdate', function () { self.checkUpdate(); });
         this._on('btnLibraryAll', function () { self.setAllLibraries(true); });
@@ -195,6 +218,8 @@ define([], function () {
 
             self.loadLibraries(config.SearchLibraryIds);
             self.loadUpdateStatus();
+            // 打开页面就取一张验证码：用户要点「登录并保存」时图已经在了。
+            self.ensureJavdbCaptcha('admin');
             Dashboard.hideLoadingMsg();
         }, function () {
             Dashboard.hideLoadingMsg();
@@ -509,6 +534,169 @@ define([], function () {
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;');
+    };
+
+    // ── 验证码登录 ──────────────────────────────────────────────────────
+    //
+    // 源站自 2026-12 起登录强制图形验证码。后台任务没有人工介入的可能，
+    // 所以验证码只在配置页过一次，换到的 token 由插件落盘（tokens/ 目录），
+    // 定时任务之后一直复用它，直到源站作废（例如同一账号在手机 App 登录把它顶掉）。
+    //
+    // key 是一次性的：任何一次提交失败（哪怕串本身写对了）都必须换新图。
+    // 因此这里不在同一个 key 上做「大小写/AI 纠错」式的重试，那只会白烧一次登录机会。
+
+    JavdbPlaylistsConfigController.prototype.captchaElements = function (scope) {
+        var map = CAPTCHA_SCOPES[scope] || CAPTCHA_SCOPES.admin;
+        return {
+            img: this.$(map.img),
+            input: this.$(map.input),
+            result: this.$(map.result)
+        };
+    };
+
+    JavdbPlaylistsConfigController.prototype.setJavdbLoginResult = function (scope, level, text) {
+        var el = this.captchaElements(scope).result;
+        if (!el) {
+            return;
+        }
+
+        el.className = level === 'ok' ? 'jp-ok' : (level === 'warn' ? 'jp-warn' : 'jp-note');
+        el.textContent = text || '';
+    };
+
+    JavdbPlaylistsConfigController.prototype.describeSavedToken = function (saved) {
+        if (!saved || !saved.hasToken) {
+            return '当前没有保存登录态。';
+        }
+
+        var when = '';
+        if (saved.obtainedUtc) {
+            try {
+                when = '，获取于 ' + new Date(saved.obtainedUtc).toLocaleString();
+            } catch (e) {
+                when = '';
+            }
+        }
+
+        return '已有保存的登录态' + when + '。';
+    };
+
+    // 还没拉过图才拉：打开页面/切用户都会调它，重复拉等于白烧 captcha_key。
+    JavdbPlaylistsConfigController.prototype.ensureJavdbCaptcha = function (scope) {
+        if (this.captchaLoaded[scope]) {
+            return;
+        }
+
+        this.captchaLoaded[scope] = true;
+        this.loadJavdbCaptcha(scope);
+    };
+
+    JavdbPlaylistsConfigController.prototype.loadJavdbCaptcha = function (scope, keepMessage) {
+        var self = this;
+        var els = self.captchaElements(scope);
+        if (!els.img) {
+            return;
+        }
+
+        // 换图前先清掉旧 key：否则用户看着新图、提交的却是旧 key 对应的答案。
+        self.captchaKeys[scope] = '';
+        els.img.removeAttribute('src');
+        if (els.input) {
+            els.input.value = '';
+        }
+
+        var payload = {};
+        if (self.selectedUserId) {
+            payload.UserId = self.selectedUserId;
+        }
+
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JavdbPlaylists/Captcha'),
+            data: JSON.stringify(payload),
+            contentType: 'application/json',
+            dataType: 'json'
+        }).then(function (data) {
+            if (!data || !data.ok) {
+                self.setJavdbLoginResult(scope, 'warn', (data && data.message) || '获取验证码失败。');
+                return;
+            }
+
+            self.captchaKeys[scope] = data.key;
+            els.img.src = data.image;
+
+            // keepMessage=true 是登录失败后换图的场景：那条错误信息必须留在页面上，
+            // 否则用户刚看到「验证码不对」就被「已有保存的登录态」覆盖掉。
+            if (!keepMessage) {
+                self.setJavdbLoginResult(scope, 'note', self.describeSavedToken(data.savedToken));
+            }
+        }, function () {
+            self.setJavdbLoginResult(scope, 'warn', '获取验证码失败，请检查 Emby 服务器到源站的网络。');
+        });
+    };
+
+    JavdbPlaylistsConfigController.prototype.submitJavdbLogin = function (scope) {
+        var self = this;
+        var els = self.captchaElements(scope);
+        var key = self.captchaKeys[scope];
+        var word = els.input ? els.input.value.trim() : '';
+
+        if (!key) {
+            self.setJavdbLoginResult(scope, 'warn', '验证码未加载，请点击图片重试。');
+            return;
+        }
+
+        if (!word) {
+            self.setJavdbLoginResult(scope, 'warn', '请输入验证码。');
+            return;
+        }
+
+        var payload = {
+            CaptchaKey: key,
+            Captcha: word
+        };
+        if (self.selectedUserId) {
+            payload.UserId = self.selectedUserId;
+        }
+
+        Dashboard.showLoadingMsg();
+
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JavdbPlaylists/Login'),
+            data: JSON.stringify(payload),
+            contentType: 'application/json',
+            dataType: 'json'
+        }).then(function (data) {
+            Dashboard.hideLoadingMsg();
+
+            if (data && data.ok) {
+                self.setJavdbLoginResult(scope, 'ok', data.message || '登录成功，登录态已保存。');
+                self.captchaKeys[scope] = '';
+                if (els.input) {
+                    els.input.value = '';
+                }
+
+                return;
+            }
+
+            var message = (data && data.message) || '登录失败。';
+            if (data && data.captchaFailed) {
+                // 后端此时的消息是「驗證碼錯誤」的完整原文（带 action 后缀），
+                // 对用户没有额外信息，直接换成能指导动作的短句。
+                message = '验证码不正确，已换一张，请重新输入。';
+            }
+
+            self.setJavdbLoginResult(scope, 'warn', message);
+
+            // key 已消耗：无论哪种失败都换图。密码错的场景换图当然也没用，
+            // 但至少不会让用户对着一个已失效的 key 反复提交。
+            self.loadJavdbCaptcha(scope, true);
+        }, function () {
+            Dashboard.hideLoadingMsg();
+            self.setJavdbLoginResult(scope, 'warn', '登录请求失败，请查看 Emby 日志。');
+            self.loadJavdbCaptcha(scope, true);
+        });
     };
 
     // ── 测试登录 ────────────────────────────────────────────────────────
@@ -837,6 +1025,11 @@ define([], function () {
         }
         user = user || { userId: userId, userName: userId };
 
+        // 换了编辑对象就重新拉图：提示里的「已有登录态」是按账号算的，
+        // 沿用一个旧 key 会让用户以为当前账号已经授权过了。
+        self.captchaLoaded.profile = false;
+        self.captchaKeys.profile = '';
+
         self.fillProfileEditor(self.profilesById[userId], user);
 
         var hint = self.$('profileUserHint');
@@ -891,6 +1084,9 @@ define([], function () {
                 ? '上次保存：' + self.formatDate(profile.updatedUtc)
                 : '尚未保存过配置（保存后会按这里的设置生成播放列表）。';
         }
+
+        // 普通用户看不到管理节，他们的账号就在这一节 —— 图必须在这里也有。
+        self.ensureJavdbCaptcha('profile');
     };
 
     JavdbPlaylistsConfigController.prototype.renderSharedUsers = function (selectedIds, excludeUserId) {

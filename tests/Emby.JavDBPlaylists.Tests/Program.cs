@@ -887,6 +887,38 @@ Check("设备标识稳定", JavdbSignature.DeriveDeviceUuid("User") == JavdbSign
 Check("不同账号不同设备", JavdbSignature.DeriveDeviceUuid("a") != JavdbSignature.DeriveDeviceUuid("b"));
 Check("设备标识是 UUID", Guid.TryParse(JavdbSignature.DeriveDeviceUuid("user"), out _));
 
+// 登录态落盘：源站强制验证码之后，定时任务唯一的活路就是复用这份 token。
+// 所以「跨实例读回」「按账号隔离」「坏文件不炸」这三条必须有测试兜住。
+Console.WriteLine("== JavDB 登录态存储 ==");
+var tokenDir = Path.Combine(Path.GetTempPath(), "jp-token-" + Guid.NewGuid().ToString("N"));
+var tokenStore = new JavdbTokenStore(tokenDir, SilentLogger.Instance);
+
+Check("初始没有登录态", tokenStore.LoadToken("a@b.c") is null);
+
+tokenStore.Save("a@b.c", "tok-A", DateTimeOffset.FromUnixTimeSeconds(1700000000));
+var reloaded = new JavdbTokenStore(tokenDir, SilentLogger.Instance).Load("A@B.C");
+Check("跨实例可读回（账号大小写不敏感）", reloaded?.Token == "tok-A", reloaded?.Token);
+Check("保留获取时间", reloaded?.ObtainedUtc.ToUnixTimeSeconds() == 1700000000);
+
+tokenStore.Save("other@b.c", "tok-B");
+Check("不同账号落到不同文件", tokenStore.FilePath("a@b.c") != tokenStore.FilePath("other@b.c"));
+Check("不同账号互不影响",
+    tokenStore.LoadToken("a@b.c") == "tok-A" && tokenStore.LoadToken("other@b.c") == "tok-B");
+
+tokenStore.Save("a@b.c", string.Empty);
+Check("空 token 不覆盖已有值", tokenStore.LoadToken("a@b.c") == "tok-A");
+
+File.WriteAllText(tokenStore.FilePath("broken@b.c"), "{ this is not json");
+Check("损坏文件按未登录处理", tokenStore.LoadToken("broken@b.c") is null);
+
+tokenStore.Clear("a@b.c");
+Check("Clear 删除登录态", tokenStore.LoadToken("a@b.c") is null);
+
+Check("验证码错要被判成「换图重试」",
+    new JavdbLoginResult { Action = "InvalidCaptcha" }.IsCaptchaFailure);
+Check("密码错不算验证码错",
+    !(new JavdbLoginResult { Action = "NonExistentUser" }).IsCaptchaFailure);
+
 Console.WriteLine();
 Console.WriteLine(failures == 0
     ? $"全部通过：{total} 项。"
