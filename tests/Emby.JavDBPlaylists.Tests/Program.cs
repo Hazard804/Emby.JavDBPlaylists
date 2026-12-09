@@ -919,6 +919,36 @@ Check("验证码错要被判成「换图重试」",
 Check("密码错不算验证码错",
     !(new JavdbLoginResult { Action = "NonExistentUser" }).IsCaptchaFailure);
 
+// 配置页的「填账号 → 过验证码 → 保存」顺序要求取码时能带上还没落盘的账号密码。
+// 覆盖规则错一条就会出事：密码框留空被当成"清空密码"，定时任务就会拿空密码登录。
+Console.WriteLine("== 页面账号密码覆盖 ==");
+var globalCfg = new PluginConfiguration
+{
+    JavdbUsername = "global@b.c",
+    JavdbPassword = "global-pass"
+};
+
+var unsavedProfile = new UserPlaylistProfile { UserId = "u1" };
+var unsavedEffective = globalCfg.ForUser(unsavedProfile);
+Check("未保存的 profile 回落到全局账号",
+    unsavedEffective.JavdbUsername == "global@b.c" && unsavedEffective.JavdbPassword == "global-pass");
+
+unsavedEffective.ApplyCredentialOverrides("typed@b.c", "typed-pass");
+Check("页面输入可覆盖账号与密码",
+    unsavedEffective.JavdbUsername == "typed@b.c" && unsavedEffective.JavdbPassword == "typed-pass");
+Check("覆盖不污染全局配置",
+    globalCfg.JavdbUsername == "global@b.c" && globalCfg.JavdbPassword == "global-pass");
+
+var keepSaved = globalCfg.ForUser(unsavedProfile);
+keepSaved.ApplyCredentialOverrides("  ", "");
+Check("空输入保持已保存的账号密码",
+    keepSaved.JavdbUsername == "global@b.c" && keepSaved.JavdbPassword == "global-pass");
+
+var trimmed = globalCfg.ForUser(unsavedProfile);
+trimmed.ApplyCredentialOverrides("  spaced@b.c  ", "  pass  ");
+Check("输入两侧空白会被裁掉",
+    trimmed.JavdbUsername == "spaced@b.c" && trimmed.JavdbPassword == "pass");
+
 Console.WriteLine();
 Console.WriteLine(failures == 0
     ? $"全部通过：{total} 项。"

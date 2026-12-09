@@ -37,6 +37,26 @@ public sealed class GetJavdbLoginCaptcha
 {
     /// <summary>取哪个用户的账号配置；留空 = 当前登录用户（管理员留空则用全局配置）。</summary>
     public string? UserId { get; set; }
+
+    /// <summary>
+    /// 页面上「还没保存」的 JavDB 用户名。留空 = 用已保存的配置。
+    ///
+    /// 多用户模式下这里必须能覆盖：用户是先填账号密码、再点登录、最后才保存的，
+    /// 要求「先保存才能取码」会卡死在这个顺序上（第一版就是，表现为取码直接报
+    /// 「这个用户还没有保存过片单配置」）。
+    /// </summary>
+    public string? Username { get; set; }
+
+    /// <summary>同上，页面上的密码（取验证码本身不需要密码，只用于回显与登录）。</summary>
+    public string? Password { get; set; }
+
+    /// <summary>
+    /// 是否对「全局账号」操作（管理员「JavDB 账号」节，就是页面上保存全局配置的那块）。
+    ///
+    /// 多用户模式下不加这个标记会解析到管理员自己那份 profile —— 于是从管理节登录
+    /// 得到的 token 落在 profile 账号名下，而其他用户回落到全局账号时还是没 token。
+    /// </summary>
+    public bool UseGlobal { get; set; }
 }
 
 /// <summary>
@@ -55,6 +75,15 @@ public sealed class JavdbCaptchaLogin
 
     /// <summary>用户看图输入的内容。</summary>
     public string Captcha { get; set; } = string.Empty;
+
+    /// <summary>页面上「还没保存」的 JavDB 用户名；留空 = 用已保存的配置。</summary>
+    public string? Username { get; set; }
+
+    /// <summary>页面上「还没保存」的 JavDB 密码；留空 = 用已保存的密码。</summary>
+    public string? Password { get; set; }
+
+    /// <summary>是否对「全局账号」操作；见 <see cref="GetJavdbLoginCaptcha.UseGlobal"/>。</summary>
+    public bool UseGlobal { get; set; }
 }
 
 /// <summary>读取插件自动更新状态（不触发网络请求）。</summary>
@@ -312,15 +341,14 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             return Error("插件尚未初始化。");
         }
 
-        var (target, resolveError) = ResolveJavdbTarget(request.UserId);
+        // 取码不要求配置已保存：用户可能刚打开页面、账号还停在输入框里。
+        var (target, resolveError) = ResolveJavdbTarget(
+            request.UserId, allowUnsavedProfile: true,
+            usernameOverride: request.Username, passwordOverride: request.Password,
+            useGlobalAccount: request.UseGlobal);
         if (target is null)
         {
             return Error(resolveError);
-        }
-
-        if (target.Config.JavdbUsername.Length == 0)
-        {
-            return Error("请先填写 JavDB 用户名/邮箱并保存，再获取验证码。");
         }
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -340,13 +368,21 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
         {
             var (key, image) = await client.FetchCaptchaAsync(timeout.Token).ConfigureAwait(false);
 
+            var account = target.Config.JavdbUsername;
+
             return new Dictionary<string, object?>
             {
                 ["ok"] = true,
                 ["key"] = key,
                 ["image"] = "data:image/gif;base64," + Convert.ToBase64String(image),
-                ["account"] = target.Config.JavdbUsername,
-                ["savedToken"] = DescribeSavedToken(tokenStore, target.Config.JavdbUsername)
+                ["account"] = account,
+                ["profileSaved"] = target.ProfileSaved,
+                // 账号还没填也能取到图（key 与账号无关，填完再提交即可），
+                // 但得明确告诉用户下一步该干什么，否则他只会盯着图不知道点哪儿。
+                ["hint"] = account.Length > 0
+                    ? string.Empty
+                    : "还没填 JavDB 用户名 / 邮箱，填完再输入验证码登录。",
+                ["savedToken"] = DescribeSavedToken(tokenStore, account)
             };
         }
         catch (OperationCanceledException)
@@ -373,7 +409,10 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             return Error("插件尚未初始化。");
         }
 
-        var (target, resolveError) = ResolveJavdbTarget(request.UserId);
+        var (target, resolveError) = ResolveJavdbTarget(
+            request.UserId, allowUnsavedProfile: true,
+            usernameOverride: request.Username, passwordOverride: request.Password,
+            useGlobalAccount: request.UseGlobal);
         if (target is null)
         {
             return Error(resolveError);
@@ -394,7 +433,12 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
 
         if (target.Config.JavdbUsername.Length == 0)
         {
-            return Error("请先填写 JavDB 用户名/邮箱并保存，再登录。");
+            return Error("请先填写 JavDB 用户名 / 邮箱。");
+        }
+
+        if (target.Config.JavdbPassword.Length == 0)
+        {
+            return Error("请先填写 JavDB 密码。");
         }
 
         var tokenStore = new JavdbTokenStore(plugin.StateDirectory, PluginLog.Logger);
@@ -435,8 +479,12 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
         return new Dictionary<string, object?>
         {
             ["ok"] = true,
-            ["message"] = $"登录成功，登录态已保存（账号 {username}），定时任务会直接复用。",
+            ["message"] = target.ProfileSaved
+                ? $"登录成功，登录态已保存（账号 {username}），定时任务会直接复用。"
+                : $"登录成功，登录态已保存（账号 {username}）。这份配置还没保存 —— "
+                  + "请点页面上的「保存」，否则定时任务不会使用它。",
             ["account"] = username,
+            ["profileSaved"] = target.ProfileSaved,
             ["savedToken"] = DescribeSavedToken(tokenStore, username)
         };
     }
@@ -698,9 +746,30 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
         PluginConfiguration Config,
         string UserId,
         string StateFileName,
-        bool IsAdmin);
+        bool IsAdmin)
+    {
+        /// <summary>
+        /// 这个用户是否已经有保存过的片单配置。
+        ///
+        /// 只影响提示文案：未保存时登录照样能做（token 按账号落盘），
+        /// 但定时任务要用上这份配置，还差用户点一次「保存」。
+        /// </summary>
+        public bool ProfileSaved { get; init; }
+    }
 
-    private (JavdbTarget? Target, string Error) ResolveJavdbTarget(string? requestedUserId)
+    /// <summary>
+    /// 解析「这次操作针对谁的 JavDB 账号」。
+    ///
+    /// <paramref name="allowUnsavedProfile"/> 是验证码/登录那条链路的关键：
+    /// 用户是「填账号密码 → 过验证码 → 保存」的顺序，中间拿一次配置不应该要求
+    /// 先落盘。为 <c>true</c> 时未保存就用全局配置 + 页面传上来的账号密码兜底。
+    /// </summary>
+    private (JavdbTarget? Target, string Error) ResolveJavdbTarget(
+        string? requestedUserId,
+        bool allowUnsavedProfile = false,
+        string? usernameOverride = null,
+        string? passwordOverride = null,
+        bool useGlobalAccount = false)
     {
         var plugin = Plugin.Instance;
         if (plugin is null)
@@ -728,19 +797,51 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             return (null, "没有权限操作其他用户的 JavDB 账号。");
         }
 
+        if (useGlobalAccount)
+        {
+            // 管理节改的是全局配置，登录也必须针对全局账号，否则 token 会落到
+            // 管理员自己那份 profile 名下，而回落到全局账号的用户拿不到。
+            if (!isAdmin)
+            {
+                return (null, "全局 JavDB 账号操作是管理员操作。");
+            }
+
+            var globalForAdmin = config.ForUser(new UserPlaylistProfile { UserId = targetUserId });
+            globalForAdmin.ApplyCredentialOverrides(usernameOverride, passwordOverride);
+            return (new JavdbTarget(globalForAdmin, targetUserId, "state.json", isAdmin)
+            {
+                // 全局账号本来就没有「profile 未保存」这回事，别拿它去吓管理员。
+                ProfileSaved = true
+            }, string.Empty);
+        }
+
         if (config.EnableMultiUserPlaylists)
         {
             var profile = ResolveStore().Load(targetUserId);
             if (profile is null)
             {
-                return (null, "这个用户还没有保存过片单配置。");
+                if (!allowUnsavedProfile)
+                {
+                    return (null, "这个用户还没有保存过片单配置。");
+                }
+
+                // 未保存：先把 profile 当成"全留空"，ForUser 会让每一项回落到全局配置，
+                // 再由下面的 override 用页面上的实际输入覆盖。
+                profile = new UserPlaylistProfile { UserId = targetUserId };
+                var unsaved = config.ForUser(profile);
+                unsaved.ApplyCredentialOverrides(usernameOverride, passwordOverride);
+                return (new JavdbTarget(unsaved, targetUserId, $"state-{targetUserId}.json", isAdmin)
+                {
+                    ProfileSaved = false
+                }, string.Empty);
             }
 
-            return (new JavdbTarget(
-                config.ForUser(profile),
-                targetUserId,
-                $"state-{targetUserId}.json",
-                isAdmin), string.Empty);
+            var effective = config.ForUser(profile);
+            effective.ApplyCredentialOverrides(usernameOverride, passwordOverride);
+            return (new JavdbTarget(effective, targetUserId, $"state-{targetUserId}.json", isAdmin)
+            {
+                ProfileSaved = true
+            }, string.Empty);
         }
 
         if (!isAdmin)
@@ -748,7 +849,15 @@ public sealed partial class JavdbPlaylistsService : IService, IRequiresRequest
             return (null, "多用户模式未启用：JavDB 账号操作是管理员操作。");
         }
 
-        return (new JavdbTarget(config, targetUserId, "state.json", isAdmin), string.Empty);
+        // 非多用户模式：配置就是全局那份，但绝不能就地改 ——
+        // 页面上的账号密码只是「这次登录用」，写进内存的配置会污染正在跑的同步任务。
+        // ForUser(空 profile) 本质是 MemberwiseClone + 逐项回落，正好当副本用。
+        var global = config.ForUser(new UserPlaylistProfile { UserId = targetUserId });
+        global.ApplyCredentialOverrides(usernameOverride, passwordOverride);
+        return (new JavdbTarget(global, targetUserId, "state.json", isAdmin)
+        {
+            ProfileSaved = true
+        }, string.Empty);
     }
 
     // ── 状态聚合 ──────────────────────────────────────────────────────────

@@ -401,6 +401,27 @@ public class PluginConfiguration : BasePluginConfiguration
         return clone;
     }
 
+    /// <summary>
+    /// 用配置页上「还没保存」的账号密码覆盖这份配置（通常用在 <see cref="ForUser"/> 的副本上）。
+    ///
+    /// 只覆盖非空值：密码框留空表示「沿用已保存的密码」，这是配置页一直以来的约定，
+    /// 空串不能当成「把密码改成空」—— 真那样做会让定时任务拿着空密码去登录。
+    /// </summary>
+    public void ApplyCredentialOverrides(string? username, string? password)
+    {
+        var user = (username ?? string.Empty).Trim();
+        if (user.Length > 0)
+        {
+            JavdbUsername = user;
+        }
+
+        var pass = (password ?? string.Empty).Trim();
+        if (pass.Length > 0)
+        {
+            JavdbPassword = pass;
+        }
+    }
+
     private static void ValidateRange(
         int min,
         int max,

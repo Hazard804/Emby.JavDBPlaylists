@@ -8,7 +8,7 @@
 <div id="JavdbPlaylistsConfigPage"
      data-role="page"
      class="page type-interior pluginConfigurationPage"
-     data-controller="__plugin/JavdbPlaylistsjs190"
+     data-controller="__plugin/JavdbPlaylistsjs191"
      data-title="JavDB Playlists"
      data-require="emby-input,emby-button,emby-checkbox,emby-select,emby-textarea">
 
@@ -103,7 +103,7 @@
                 <div id="profileLoginResult" class="jp-note"></div>
 
                 <div class="jp-note">
-                    先保存上面的账号与密码，再过一次验证码。<br />
+                    顺序：填好上面的账号与密码 → 输入右侧验证码 → 点「登录并保存」→ 最后点页面底部「保存」。<br />
                     源站登录强制图形验证码，定时任务无法自己过码；登录态会存在服务器上供后续同步复用。
                 </div>
 
@@ -218,6 +218,16 @@
                     background: #fff;
                     cursor: pointer;
                     object-fit: contain;
+                }
+
+                /* 还没拉到图时的占位：斜纹底，配合 1x1 透明像素避免浏览器画破图图标。 */
+                #JavdbPlaylistsConfigPage .jp-captcha-pending {
+                    background: repeating-linear-gradient(
+                        45deg,
+                        rgba(127, 127, 127, 0.14) 0,
+                        rgba(127, 127, 127, 0.14) 6px,
+                        transparent 6px,
+                        transparent 12px);
                 }
 
                 /* 未加载出图时留一块占位，避免按钮左右跳动。 */

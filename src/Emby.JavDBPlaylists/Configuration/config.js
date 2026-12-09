@@ -4,10 +4,23 @@ define([], function () {
     // 验证码 UI 有两处：管理员「JavDB 账号」节，和普通用户自己的 profile 节。
     // 多用户模式下普通用户看不到管理节，但他们的账号同样要过验证码 ——
     // 只在一处放 UI 的话，普通用户的同步会永远卡在「需要重新授权」。
+    //
+    // username/password 是同一区块里的账号输入框：取码/登录都要把它们带上，
+    // 因为「填账号 → 过码 → 保存」是用户的自然顺序，中间那次请求还没落盘。
     var CAPTCHA_SCOPES = {
-        admin: { img: 'imgJavdbCaptcha', input: 'txtJavdbCaptcha', result: 'javdbLoginResult' },
-        profile: { img: 'imgProfileCaptcha', input: 'txtProfileCaptcha', result: 'profileLoginResult' }
+        admin: {
+            img: 'imgJavdbCaptcha', input: 'txtJavdbCaptcha', result: 'javdbLoginResult',
+            username: 'txtJavdbUsername', password: 'txtJavdbPassword'
+        },
+        profile: {
+            img: 'imgProfileCaptcha', input: 'txtProfileCaptcha', result: 'profileLoginResult',
+            username: 'txtProfileUsername', password: 'txtProfilePassword'
+        }
     };
+
+    // 1x1 透明 GIF。图片位在「还没拉到图」时用它占位，
+    // 避免 <img> 没有 src 时浏览器画出那个破图图标（用户看到的就是「无法显示验证码」）。
+    var EMPTY_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
     // Emby 4.10 的插件配置页必须声明 data-controller，否则视图会一直带 page-hidden 不显示。
     // 页面 HTML 里的内联 <script> 是通过 innerHTML 插入的，浏览器不会执行，
@@ -69,9 +82,25 @@ define([], function () {
 
         Object.keys(CAPTCHA_SCOPES).forEach(function (scope) {
             var img = self.$(CAPTCHA_SCOPES[scope].img);
-            if (img) {
-                img.addEventListener('click', function () { self.loadJavdbCaptcha(scope); });
+            if (!img) {
+                return;
             }
+
+            img.addEventListener('click', function () { self.loadJavdbCaptcha(scope); });
+
+            // 兜底：data: 内嵌图被浏览器策略拦掉、或图片本身解不开时，
+            // 页面会留一个破图图标（用户看到的就是「无法显示验证码」）。
+            // 这里退回占位状态并给出可执行提示，而不是让用户对着裂图猜。
+            img.addEventListener('error', function () {
+                if (!img.getAttribute('src') || img.getAttribute('src') === EMPTY_IMAGE) {
+                    return;
+                }
+                self.setCaptchaPlaceholder(img);
+                self.setJavdbLoginResult(scope, 'warn',
+                    '浏览器没能显示这张验证码图，点图片可以重新获取。');
+            });
+
+            self.setCaptchaPlaceholder(img);
         });
 
         this._on('btnRefreshStatus', function () { self.loadStatus(); });
@@ -550,8 +579,35 @@ define([], function () {
         return {
             img: this.$(map.img),
             input: this.$(map.input),
-            result: this.$(map.result)
+            result: this.$(map.result),
+            username: this.$(map.username),
+            password: this.$(map.password)
         };
+    };
+
+    // 把这一区块里「还没保存」的账号密码取出来，随取码/登录请求一起发给服务端。
+    // 留空就不带：服务端会用已保存的配置（密码框留空 = 沿用旧密码）。
+    JavdbPlaylistsConfigController.prototype.captchaCredentials = function (scope) {
+        var els = this.captchaElements(scope);
+        var payload = {};
+        var user = els.username && els.username.value ? els.username.value.trim() : '';
+        var pass = els.password && els.password.value ? els.password.value.trim() : '';
+        if (user) {
+            payload.Username = user;
+        }
+        if (pass) {
+            payload.Password = pass;
+        }
+        return payload;
+    };
+
+    // 图片位回到「待加载」状态：占位像素 + 斜纹底，不显示破图图标。
+    JavdbPlaylistsConfigController.prototype.setCaptchaPlaceholder = function (img) {
+        if (!img) {
+            return;
+        }
+        img.src = EMPTY_IMAGE;
+        img.classList.add('jp-captcha-pending');
     };
 
     JavdbPlaylistsConfigController.prototype.setJavdbLoginResult = function (scope, level, text) {
@@ -600,13 +656,17 @@ define([], function () {
 
         // 换图前先清掉旧 key：否则用户看着新图、提交的却是旧 key 对应的答案。
         self.captchaKeys[scope] = '';
-        els.img.removeAttribute('src');
+        self.setCaptchaPlaceholder(els.img);
         if (els.input) {
             els.input.value = '';
         }
 
-        var payload = {};
-        if (self.selectedUserId) {
+        var payload = self.captchaCredentials(scope);
+        if (scope === 'admin') {
+            // 管理节改的是全局配置，登录也要针对全局账号；带上 UserId 反而会解析到
+            // 管理员自己那份 profile，token 落在别人用不到的键上。
+            payload.UseGlobal = true;
+        } else if (self.selectedUserId) {
             payload.UserId = self.selectedUserId;
         }
 
@@ -623,13 +683,21 @@ define([], function () {
             }
 
             self.captchaKeys[scope] = data.key;
+            els.img.classList.remove('jp-captcha-pending');
             els.img.src = data.image;
 
             // keepMessage=true 是登录失败后换图的场景：那条错误信息必须留在页面上，
             // 否则用户刚看到「验证码不对」就被「已有保存的登录态」覆盖掉。
-            if (!keepMessage) {
-                self.setJavdbLoginResult(scope, 'note', self.describeSavedToken(data.savedToken));
+            if (keepMessage) {
+                return;
             }
+
+            if (data.hint) {
+                self.setJavdbLoginResult(scope, 'note', data.hint);
+                return;
+            }
+
+            self.setJavdbLoginResult(scope, 'note', self.describeSavedToken(data.savedToken));
         }, function () {
             self.setJavdbLoginResult(scope, 'warn', '获取验证码失败，请检查 Emby 服务器到源站的网络。');
         });
@@ -655,7 +723,16 @@ define([], function () {
             CaptchaKey: key,
             Captcha: word
         };
-        if (self.selectedUserId) {
+        var creds = self.captchaCredentials(scope);
+        if (creds.Username) {
+            payload.Username = creds.Username;
+        }
+        if (creds.Password) {
+            payload.Password = creds.Password;
+        }
+        if (scope === 'admin') {
+            payload.UseGlobal = true;
+        } else if (self.selectedUserId) {
             payload.UserId = self.selectedUserId;
         }
 
@@ -671,11 +748,15 @@ define([], function () {
             Dashboard.hideLoadingMsg();
 
             if (data && data.ok) {
-                self.setJavdbLoginResult(scope, 'ok', data.message || '登录成功，登录态已保存。');
+                // profileSaved=false：token 已落盘，但这份配置还没保存 ——
+                // 定时任务读的是保存后的配置，必须用 warn 让用户看见后半句。
+                self.setJavdbLoginResult(scope, data.profileSaved === false ? 'warn' : 'ok',
+                    data.message || '登录成功，登录态已保存。');
                 self.captchaKeys[scope] = '';
                 if (els.input) {
                     els.input.value = '';
                 }
+                self.setCaptchaPlaceholder(els.img);
 
                 return;
             }
